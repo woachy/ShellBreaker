@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Optional
@@ -19,6 +20,8 @@ from core.sandbox import (
     KNOWN_ARCHIVE_EXTS,
     POTENTIAL_DISGUISE_EXTS,
     SANDBOX_CONTAINER_NAME,
+    check_volume_completeness,
+    detect_embedded_archive,
     is_secondary_volume,
 )
 
@@ -38,9 +41,93 @@ IGNORED_TEMP_EXTS = frozenset({
     ".bc!",
     ".opdownload",
     ".partial",
+    ".td",
 })
 
 _WATCH_CANDIDATE_EXTS = frozenset(KNOWN_ARCHIVE_EXTS) | frozenset(POTENTIAL_DISGUISE_EXTS)
+
+_RE_VOL_PART_RAR = re.compile(r"^(.*)\.part(\d+)\.rar$", re.IGNORECASE)
+_RE_VOL_NUM_SPLIT = re.compile(r"^(.*)\.(\d{3,})$", re.IGNORECASE)
+_RE_VOL_CLASSIC_RAR = re.compile(r"^(.*)\.(?:rar|r\d{2,})$", re.IGNORECASE)
+_RE_VOL_CLASSIC_ZIP = re.compile(r"^(.*)\.(?:zip|z\d{2,})$", re.IGNORECASE)
+_RE_VOL_PART_INCOMPLETE = re.compile(r"^(.*)\.part\d+$", re.IGNORECASE)
+
+
+def _call_is_secondary_volume(path: Path, siblings: Optional[list[Path]] = None) -> bool:
+    """兼容调用 is_secondary_volume(path_or_name, siblings=...)。"""
+    try:
+        if siblings is not None:
+            return bool(is_secondary_volume(path, siblings=siblings))
+        return bool(is_secondary_volume(path))
+    except TypeError:
+        return bool(is_secondary_volume(path.name))
+
+
+def _call_check_volume_completeness(
+    path: Path, siblings: Optional[list[Path]] = None
+) -> tuple[bool, list[str]]:
+    """兼容调用 check_volume_completeness(file_path, siblings=...)。"""
+    if siblings is not None:
+        try:
+            return check_volume_completeness(path, siblings=siblings)
+        except TypeError:
+            pass
+    return check_volume_completeness(path)
+
+
+def _is_temp_download_file(path: Path) -> bool:
+    """判断文件是否为下载器临时文件（注意区分 .part2.rar 非临时后缀，.part2.rar.crdownload / xxx.rar.part 为临时后缀）。"""
+    low_name = path.name.lower()
+    if low_name.endswith(".td.cfg"):
+        return True
+    return path.suffix.lower() in IGNORED_TEMP_EXTS
+
+
+def _strip_temp_suffixes(filename: str) -> str:
+    """剥离末尾一层或多层下载临时后缀，还原真实目标文件名用于分卷族匹配。"""
+    name = filename
+    while True:
+        low = name.lower()
+        if low.endswith(".td.cfg"):
+            name = name[:-7]
+            continue
+        suffix = Path(name).suffix.lower()
+        if suffix and suffix in IGNORED_TEMP_EXTS:
+            name = name[: -len(suffix)]
+            continue
+        break
+    return name
+
+
+def _get_volume_family(filename: str) -> Optional[tuple[str, str]]:
+    """提取文件所属的分卷族标识 (family_kind, normalized_base)，非分卷命名返回 None。"""
+    m = _RE_VOL_PART_RAR.match(filename)
+    if m:
+        return ("part_rar", m.group(1).lower())
+    m = _RE_VOL_NUM_SPLIT.match(filename)
+    if m:
+        return ("num_split", m.group(1).lower())
+    m = _RE_VOL_CLASSIC_RAR.match(filename)
+    if m:
+        return ("classic_rar", m.group(1).lower())
+    m = _RE_VOL_CLASSIC_ZIP.match(filename)
+    if m:
+        return ("classic_zip", m.group(1).lower())
+    return None
+
+
+def _temp_file_matches_family(temp_path: Path, family: tuple[str, str]) -> bool:
+    """判断一个临时下载文件是否属于指定分卷族。"""
+    stripped = _strip_temp_suffixes(temp_path.name)
+    if not stripped or stripped == temp_path.name:
+        return False
+    if _get_volume_family(stripped) == family:
+        return True
+    if family[0] == "part_rar":
+        m = _RE_VOL_PART_INCOMPLETE.match(stripped)
+        if m and m.group(1).lower() == family[1]:
+            return True
+    return False
 
 
 # =====================================================================
@@ -230,9 +317,14 @@ class WatchFolderService(QObject):
         self._watch_dir: Optional[Path] = None
         self._running = False
 
-        self._known_files: set[Path] = set()
+        # path -> (st_size, st_mtime_ns)，支持同名重下/覆盖更新自动重新触发
+        self._known_files: dict[Path, tuple[int, int]] = {}
         # path -> (size, mtime_ns, first_stable_monotonic)
         self._pending: dict[Path, tuple[int, int, float]] = {}
+        # 分卷等待队列：已稳定但尚等待同族分卷齐全/临时文件落盘的首卷 path -> (size, mtime_ns)
+        self._waiting_volumes: dict[Path, tuple[int, int]] = {}
+        # 记录已按某分卷组指纹成功发射过 file_ready 的首卷，避免同组重复触发，同时支持后续新次卷补齐后重触发
+        self._emitted_volume_groups: dict[Path, frozenset[tuple[str, Optional[tuple[int, int]]]]] = {}
 
         self._watcher: Optional[QFileSystemWatcher] = None
 
@@ -241,7 +333,7 @@ class WatchFolderService(QObject):
         self._timer.timeout.connect(self._scan_once)
 
     def start(self, folder_path: str | Path) -> bool:
-        """开始监听指定目录，预先记录已有旧文件避免误触发。"""
+        """开始监听指定目录，预先记录已有旧文件指纹避免误触发。"""
         try:
             target = Path(folder_path).resolve()
         except OSError:
@@ -254,8 +346,13 @@ class WatchFolderService(QObject):
 
         try:
             for entry in target.iterdir():
-                if entry.is_file():
-                    self._known_files.add(entry.resolve())
+                try:
+                    if entry.is_file():
+                        resolved = entry.resolve()
+                        st = resolved.stat()
+                        self._known_files[resolved] = (st.st_size, st.st_mtime_ns)
+                except OSError:
+                    continue
         except OSError as e:
             logger.warning(f"初始化监听目录快照失败 ({target}): {e}")
             return False
@@ -289,10 +386,16 @@ class WatchFolderService(QObject):
         self._watch_dir = None
         self._known_files.clear()
         self._pending.clear()
+        self._waiting_volumes.clear()
+        self._emitted_volume_groups.clear()
 
     def is_running(self) -> bool:
         """返回服务是否处于运行状态。"""
         return self._running
+
+    def has_pending_files(self) -> bool:
+        """返回监听服务运行中且存在处于 3s 稳定期检测的待落盘文件。"""
+        return bool(self._running and self._pending)
 
     def watch_dir(self) -> Optional[Path]:
         """返回当前正在监听的目录路径，未运行时返回 None。"""
@@ -303,19 +406,28 @@ class WatchFolderService(QObject):
             self._scan_once()
 
     @staticmethod
-    def _is_candidate_file(path: Path) -> bool:
-        """判断直接子文件是否为需关注的新增压缩包/伪装包候选文件。"""
+    def _is_candidate_file(path: Path, siblings: Optional[list[Path]] = None) -> bool:
+        """判断直接子文件是否为需关注的新增压缩包/伪装包主候选文件。"""
         name = path.name
         if name == SANDBOX_CONTAINER_NAME or name.startswith("."):
             return False
-        ext = path.suffix.lower()
-        if ext in IGNORED_TEMP_EXTS:
+        if _is_temp_download_file(path):
             return False
+        ext = path.suffix.lower()
         if ext not in _WATCH_CANDIDATE_EXTS:
             return False
-        if is_secondary_volume(name):
+        if _call_is_secondary_volume(path, siblings=siblings):
             return False
         return True
+
+    def _build_family_group_signature(
+        self, family: tuple[str, str], dir_files: list[Path]
+    ) -> frozenset[tuple[str, Optional[tuple[int, int]]]]:
+        members: list[tuple[str, Optional[tuple[int, int]]]] = []
+        for f in dir_files:
+            if _get_volume_family(f.name) == family:
+                members.append((f.name.lower(), self._known_files.get(f)))
+        return frozenset(members)
 
     def _scan_once(self) -> None:
         if not self._running or self._watch_dir is None:
@@ -326,28 +438,53 @@ class WatchFolderService(QObject):
             return
 
         now = time.monotonic()
-        seen_candidates: set[Path] = set()
 
         try:
-            entries = list(watch_root.iterdir())
+            raw_entries = list(watch_root.iterdir())
         except OSError as e:
             logger.debug(f"扫描监听目录失败 ({watch_root}): {e}")
             return
 
-        for entry in entries:
+        # Phase 1: 收集当前目录全部直接文件并自动清理已删除记录（解决同名文件删后重下失明）
+        dir_files: list[Path] = []
+        temp_entries: list[Path] = []
+        for entry in raw_entries:
             try:
                 if not entry.is_file():
                     continue
                 resolved = entry.resolve()
             except OSError:
                 continue
+            dir_files.append(resolved)
+            if _is_temp_download_file(resolved):
+                temp_entries.append(resolved)
 
-            if resolved in self._known_files:
+        current_file_set = set(dir_files)
+        for stale in [p for p in self._known_files if p not in current_file_set]:
+            self._known_files.pop(stale, None)
+        for stale in [p for p in self._pending if p not in current_file_set]:
+            self._pending.pop(stale, None)
+        for stale in [p for p in self._waiting_volumes if p not in current_file_set]:
+            self._waiting_volumes.pop(stale, None)
+        for stale in [p for p in self._emitted_volume_groups if p not in current_file_set]:
+            self._emitted_volume_groups.pop(stale, None)
+
+        # Phase 2: 稳定性检测（覆盖主候选文件与次卷分卷）
+        seen_pending: set[Path] = set()
+        stabilized_sec_families: set[tuple[str, str]] = set()
+
+        for resolved in dir_files:
+            name = resolved.name
+            if name == SANDBOX_CONTAINER_NAME or name.startswith("."):
                 continue
-            if not self._is_candidate_file(resolved):
+            if _is_temp_download_file(resolved):
                 continue
 
-            seen_candidates.add(resolved)
+            ext = resolved.suffix.lower()
+            is_sec = _call_is_secondary_volume(resolved, siblings=dir_files)
+            is_cand = (not is_sec) and (ext in _WATCH_CANDIDATE_EXTS)
+            if not is_sec and not is_cand:
+                continue
 
             try:
                 st = resolved.stat()
@@ -356,6 +493,19 @@ class WatchFolderService(QObject):
 
             size = st.st_size
             mtime_ns = st.st_mtime_ns
+            fp = (size, mtime_ns)
+
+            # 已在等待分卷队列中且指纹未变，无需重复进入 _pending
+            if resolved in self._waiting_volumes:
+                if self._waiting_volumes[resolved] == fp:
+                    continue
+                self._waiting_volumes.pop(resolved, None)
+
+            # 已完成识别且指纹未变，直接跳过（若被覆盖更新则指纹变化会自动重入检测）
+            if self._known_files.get(resolved) == fp:
+                continue
+
+            seen_pending.add(resolved)
 
             prev = self._pending.get(resolved)
             if prev is None:
@@ -378,15 +528,103 @@ class WatchFolderService(QObject):
                 self._pending[resolved] = (size, mtime_ns, now)
                 continue
 
-            self._known_files.add(resolved)
+            # 文件已稳定且解锁
             self._pending.pop(resolved, None)
-            logger.info(f"WatchFolderService 检测到稳定新文件: {resolved}")
-            self.file_ready.emit(str(resolved))
+
+            if is_sec:
+                # 记录次卷指纹，并通知 Phase 3 复查同族首卷
+                self._known_files[resolved] = fp
+                fam = _get_volume_family(name)
+                if fam is not None:
+                    stabilized_sec_families.add(fam)
+                continue
+
+            # 非标准归档后缀（POTENTIAL_DISGUISE_EXTS）：先校验真实内嵌魔数/图种，普通媒体静默忽略
+            if ext not in KNOWN_ARCHIVE_EXTS:
+                emb_ext, _ = detect_embedded_archive(resolved)
+                if emb_ext is None:
+                    self._known_files[resolved] = fp
+                    logger.debug(
+                        f"WatchFolderService 静默忽略普通非归档文件: {resolved.name}"
+                    )
+                    continue
+
+            # 标准归档或确证伪装/图种：转入分卷协同就绪检查
+            self._waiting_volumes[resolved] = fp
 
         # 清理稳定前已被删除或重命名消失的待检测记录
         for stale_path in list(self._pending.keys()):
-            if stale_path not in seen_candidates:
+            if stale_path not in seen_pending:
                 self._pending.pop(stale_path, None)
+
+        # Phase 3: 次卷落盘后唤醒同目录同族首卷（涵盖已在 _waiting_volumes 或尚未按最新分卷组入队的首卷）
+        if stabilized_sec_families:
+            for resolved in dir_files:
+                if resolved in self._waiting_volumes or resolved in self._pending:
+                    continue
+                if _is_temp_download_file(resolved):
+                    continue
+                fam = _get_volume_family(resolved.name)
+                if fam not in stabilized_sec_families:
+                    continue
+                if _call_is_secondary_volume(resolved, siblings=dir_files):
+                    continue
+                if resolved.suffix.lower() not in KNOWN_ARCHIVE_EXTS:
+                    continue
+                known_fp = self._known_files.get(resolved)
+                if known_fp is None:
+                    continue
+                current_sig = self._build_family_group_signature(fam, dir_files)
+                if self._emitted_volume_groups.get(resolved) != current_sig:
+                    self._waiting_volumes[resolved] = known_fp
+
+        # 评估所有待就绪首卷/候选文件
+        for primary_path, expected_fp in list(self._waiting_volumes.items()):
+            try:
+                st = primary_path.stat()
+                cur_fp = (st.st_size, st.st_mtime_ns)
+            except OSError:
+                self._waiting_volumes.pop(primary_path, None)
+                continue
+
+            if cur_fp != expected_fp:
+                self._waiting_volumes.pop(primary_path, None)
+                self._pending[primary_path] = (cur_fp[0], cur_fp[1], now)
+                continue
+
+            fam = _get_volume_family(primary_path.name)
+            if fam is not None:
+                # 1) 同目录存在同分卷族临时下载文件 -> 继续等待
+                if any(_temp_file_matches_family(tp, fam) for tp in temp_entries):
+                    logger.debug(
+                        f"WatchFolderService 分卷协同等待（检测到同族临时下载文件）: {primary_path.name}"
+                    )
+                    continue
+                # 2) 同族其他分卷仍在 _pending 稳定检测中 -> 继续等待
+                if any(_get_volume_family(p.name) == fam for p in self._pending):
+                    logger.debug(
+                        f"WatchFolderService 分卷协同等待（同族分卷尚未稳定）: {primary_path.name}"
+                    )
+                    continue
+                # 3) 分卷连续性预检不完整 -> 保持在 _waiting_volumes，不发射失败任务
+                is_complete, missing = _call_check_volume_completeness(
+                    primary_path, siblings=dir_files
+                )
+                if not is_complete:
+                    logger.debug(
+                        f"WatchFolderService 分卷尚未齐全，暂存等待: {primary_path.name} (缺少: {', '.join(missing)})"
+                    )
+                    continue
+
+            # 全部条件满足：登记已完成指纹并发射 file_ready
+            self._waiting_volumes.pop(primary_path, None)
+            self._known_files[primary_path] = cur_fp
+            if fam is not None:
+                self._emitted_volume_groups[primary_path] = (
+                    self._build_family_group_signature(fam, dir_files)
+                )
+            logger.info(f"WatchFolderService 检测到稳定新文件: {primary_path}")
+            self.file_ready.emit(str(primary_path))
 
 
 __all__ = [

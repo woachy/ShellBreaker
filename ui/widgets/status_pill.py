@@ -1,4 +1,4 @@
-"""状态胶囊委托：把「处理状态」列绘制成 Fluent 胶囊标签。
+"""状态胶囊委托与通用表格行委托：真胶囊圆角 + 整行悬停统一反馈。
 
 表格单元格文本保持原样（测试断言依赖 item.text()），着色只发生在绘制层。
 状态文本不做归一化：成功 / 失败 / 失败(缺失分卷: ...) / 排队中 / 正在提取 / 验证密码 /
@@ -6,16 +6,99 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics
-from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QTableView,
+)
 
 from ui.theme.theme_manager import get_current_theme
 from ui.theme.tokens import Tokens
 
 PILL_HEIGHT = 20
-PILL_PADDING = 9
+PILL_PADDING = 10
 LEFT_PADDING = 12
+
+_HOVER_PROP = "_hovered_row"
+_HOVER_FILTER_ATTR = "_sb_row_hover_filter"
+
+
+class _TableRowHoverFilter(QObject):
+    """挂在表格 viewport 上的轻量事件过滤器，维护整行 _hovered_row 并触发局部重绘。"""
+
+    def __init__(self, view: QAbstractItemView):
+        super().__init__(view)
+        self._view = view
+
+    def _repaint_row(self, row: int) -> None:
+        if row < 0:
+            return
+        vp = self._view.viewport()
+        if vp is None:
+            return
+        if isinstance(self._view, QTableView):
+            y = self._view.rowViewportPosition(row)
+            h = self._view.rowHeight(row)
+            if h > 0:
+                vp.update(QRect(0, y, vp.width(), h))
+                return
+        vp.update()
+
+    def _set_hovered_row(self, new_row: int) -> None:
+        old_raw = self._view.property(_HOVER_PROP)
+        old_row = old_raw if isinstance(old_raw, int) else -1
+        if new_row == old_row:
+            return
+        self._view.setProperty(_HOVER_PROP, new_row)
+        self._repaint_row(old_row)
+        self._repaint_row(new_row)
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        etype = event.type()
+        if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            idx = self._view.indexAt(pos)
+            self._set_hovered_row(idx.row() if idx.isValid() else -1)
+        elif etype in (QEvent.Type.Leave, QEvent.Type.HoverLeave):
+            self._set_hovered_row(-1)
+        return False
+
+
+def _ensure_row_hover_tracker(view: QAbstractItemView | None) -> None:
+    """为父表格幂等安装整行悬停跟踪过滤器。"""
+    if view is None or not isinstance(view, QAbstractItemView):
+        return
+    if getattr(view, _HOVER_FILTER_ATTR, None) is not None:
+        return
+    vp = view.viewport()
+    if vp is None:
+        return
+    view.setProperty(_HOVER_PROP, -1)
+    view.setMouseTracking(True)
+    vp.setMouseTracking(True)
+    flt = _TableRowHoverFilter(view)
+    vp.installEventFilter(flt)
+    setattr(view, _HOVER_FILTER_ATTR, flt)
+
+
+def _is_row_hovered(delegate: QStyledItemDelegate, option: QStyleOptionViewItem, index) -> bool:
+    """判断当前单元格所在行是否处于表格整行悬停态。
+
+    注意：严禁在 PySide6 委托 paint() 中读取 ``option.widget`` 裸指针（部分版本会触发
+    access violation），统一通过委托的 ``parent()`` 读取父表格的 ``_hovered_row``。
+    """
+    parent = delegate.parent()
+    if not isinstance(parent, QAbstractItemView):
+        return False
+    hovered_row = parent.property(_HOVER_PROP)
+    if not isinstance(hovered_row, int) or hovered_row < 0:
+        return False
+    row = index.row() if hasattr(index, "row") else -1
+    return isinstance(row, int) and row == hovered_row
 
 
 def status_palette(tokens: Tokens, status: str) -> tuple[str, str]:
@@ -42,19 +125,27 @@ def status_pill_font(base: QFont) -> QFont:
 
 
 class StatusPillDelegate(QStyledItemDelegate):
-    """第 2 列（处理状态）专用委托。"""
+    """第 2 列（处理状态）专用委托：真胶囊圆角 + 整行悬停底色。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        if isinstance(parent, QAbstractItemView):
+            _ensure_row_hover_tracker(parent)
 
     def paint(self, painter, option, index):  # noqa: D102
         theme = get_current_theme()
         painter.save()
-        painter.setRenderHint(painter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(painter.RenderHint.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
         rect = option.rect
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = (not selected) and _is_row_hovered(self, option, index)
 
         if selected:
             painter.fillRect(rect, QColor(theme.selection))
+        elif hovered:
+            painter.fillRect(rect, QColor(theme.row_hover))
 
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         if text:
@@ -68,9 +159,11 @@ class StatusPillDelegate(QStyledItemDelegate):
             y = rect.top() + (rect.height() - PILL_HEIGHT) / 2.0
 
             if pill_w > 0:
+                pill_rect = QRectF(x, y, pill_w, PILL_HEIGHT)
+                pill_radius = pill_rect.height() / 2.0
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(bg))
-                painter.drawRoundedRect(QRectF(x, y, pill_w, PILL_HEIGHT), 4.0, 4.0)
+                painter.drawRoundedRect(pill_rect, pill_radius, pill_radius)
 
                 inner_w = max(0, int(pill_w - PILL_PADDING * 2))
                 display_text = (
@@ -81,7 +174,7 @@ class StatusPillDelegate(QStyledItemDelegate):
                 painter.setFont(font)
                 painter.setPen(QColor(fg))
                 painter.drawText(
-                    QRectF(x, y, pill_w, PILL_HEIGHT),
+                    pill_rect,
                     int(Qt.AlignmentFlag.AlignCenter),
                     display_text,
                 )
@@ -97,10 +190,10 @@ class StatusPillDelegate(QStyledItemDelegate):
 
 
 class RowTextDelegate(QStyledItemDelegate):
-    """通用文本列委托：自绘行背景（选中/悬停）+ 12px 左内边距 + 底部分隔线。
+    """通用文本列委托：自绘行背景（选中 / 整行悬停）+ 12px 左内边距 + 底部分隔线。
 
-    所有列共用同一套背景绘制，行悬停时整行颜色一致；文本颜色按角色取
-    theme.text（主）或 theme.text2（次）。
+    所有列共用同一套背景绘制与 _hovered_row 状态，行悬停时整行颜色一致无半行断裂；
+    文本颜色按角色取 theme.text（主）或 theme.text2（次）。
     """
 
     TEXT_PADDING = 12
@@ -108,6 +201,8 @@ class RowTextDelegate(QStyledItemDelegate):
     def __init__(self, parent=None, color_key: str = "text2"):
         super().__init__(parent)
         self._color_key = color_key
+        if isinstance(parent, QAbstractItemView):
+            _ensure_row_hover_tracker(parent)
 
     def initStyleOption(self, option: QStyleOptionViewItem, index):  # noqa: N802
         super().initStyleOption(option, index)
@@ -121,11 +216,12 @@ class RowTextDelegate(QStyledItemDelegate):
         painter.save()
         rect = option.rect
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = (not selected) and _is_row_hovered(self, option, index)
 
-        # 自绘背景，避免原生 Base 色在深色主题下透出浅色块。
-        # 只画选中态：悬停态由视图按“单元格”刷新，逐列自绘会出现半行高亮。
         if selected:
             painter.fillRect(rect, QColor(theme.selection))
+        elif hovered:
+            painter.fillRect(rect, QColor(theme.row_hover))
 
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         if text:

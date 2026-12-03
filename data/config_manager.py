@@ -6,13 +6,28 @@ import copy
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
 logger = logging.getLogger("ShellBreaker.ConfigManager")
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """原子替换文件，带 3 次短退避重试 (0.02s, 0.05s) 以抵御 Windows 杀软瞬时占用锁。"""
+    delays = (0.02, 0.05)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError:
+            if attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
 
 if getattr(sys, "frozen", False):
     CONFIG_PATH = Path(sys.executable).parent / "data" / "config.json"
@@ -46,6 +61,9 @@ DEFAULT_CONFIG = {
     "enable_watch_folder": False,         # 是否开启监听文件夹自动解压
     "watch_folder_path": "",              # 监听目录路径
     "theme": "light",                     # 界面主题: "light" | "dark"
+    "auto_check_update": True,            # 启动时后台自动检查更新（12h 节流）
+    "update_mirror_prefix": "",           # 可选 GitHub 下载加速前缀（如 https://ghfast.top/），空字符串为直连/跟随系统代理
+    "ignored_update_version": "",         # 用户选择“忽略此版本”的版本号（如 "1.3.0"）
 }
 
 
@@ -80,6 +98,10 @@ class ConfigManager:
                         raise ValueError("config.json 顶层必须为 JSON 对象")
                     has_delete_mode = "delete_source_mode" in loaded
                     self._data = dict(loaded)
+                    # 温和剔除已废弃的冗余键
+                    if "disguise_min_size_mb" in self._data:
+                        self._data.pop("disguise_min_size_mb", None)
+                        logger.info("检测到已废弃配置键 'disguise_min_size_mb'，已自动清理")
                     # 填充缺失的默认键
                     for key, val in DEFAULT_CONFIG.items():
                         if key not in self._data:
@@ -92,8 +114,22 @@ class ConfigManager:
                         self._data["delete_source_after_extract"] = (
                             self._data["delete_source_mode"] != "keep"
                         )
-                except (json.JSONDecodeError, Exception) as e:
-                    logger.warning(f"config.json 损坏 ({e})，使用默认配置")
+                except (json.JSONDecodeError, ValueError) as e:
+                    backup_path = CONFIG_PATH.with_name(
+                        f"{CONFIG_PATH.name}.corrupt.{int(time.time())}.bak"
+                    )
+                    try:
+                        shutil.copy2(CONFIG_PATH, backup_path)
+                        logger.warning(
+                            f"config.json 损坏 ({e})，已备份原文件至 {backup_path} 并使用默认配置"
+                        )
+                    except OSError as bak_err:
+                        logger.warning(
+                            f"config.json 损坏 ({e})，备份失败 ({bak_err})，使用默认配置"
+                        )
+                    self._data = copy.deepcopy(DEFAULT_CONFIG)
+                except Exception as e:
+                    logger.warning(f"config.json 加载异常 ({e})，使用默认配置")
                     self._data = copy.deepcopy(DEFAULT_CONFIG)
             else:
                 self._data = copy.deepcopy(DEFAULT_CONFIG)
@@ -119,7 +155,7 @@ class ConfigManager:
                     json.dump(self._data, f, indent=2, ensure_ascii=False)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp_path, CONFIG_PATH)
+                _replace_with_retry(tmp_path, CONFIG_PATH)
             except Exception:
                 if tmp_path is not None and tmp_path.exists():
                     try:

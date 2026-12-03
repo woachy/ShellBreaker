@@ -318,9 +318,16 @@ class BaseEngine:
             return 0
 
     @staticmethod
-    def _calc_dir_size(dir_path: Path) -> int:
-        """递归安全计算目录当前已写入的总字节数，用于沙箱体积旁路进度估算。"""
+    def _calc_dir_size_with_stats(
+        dir_path: Path,
+        max_files: int = 0,
+    ) -> tuple[int, int, bool]:
+        """
+        递归安全计算目录当前已写入的总字节数及文件数量。
+        当 max_files > 0 且扫描到的文件数超过 max_files 时立即中断遍历并返回 exceeded=True。
+        """
         total = 0
+        file_count = 0
         try:
             stack = [str(dir_path)]
             while stack:
@@ -332,6 +339,9 @@ class BaseEngine:
                                 if entry.is_dir(follow_symlinks=False):
                                     stack.append(entry.path)
                                 elif entry.is_file(follow_symlinks=False):
+                                    file_count += 1
+                                    if max_files > 0 and file_count > max_files:
+                                        return total, file_count, True
                                     total += entry.stat(follow_symlinks=False).st_size
                             except OSError:
                                 continue
@@ -339,6 +349,12 @@ class BaseEngine:
                     continue
         except Exception:
             pass
+        return total, file_count, False
+
+    @staticmethod
+    def _calc_dir_size(dir_path: Path) -> int:
+        """递归安全计算目录当前已写入的总字节数，用于沙箱体积旁路进度估算。"""
+        total, _, _ = BaseEngine._calc_dir_size_with_stats(dir_path, max_files=0)
         return total
 
     @staticmethod
@@ -438,6 +454,8 @@ class BaseEngine:
 
         start_time = time.monotonic()
         last_size_poll = start_time
+        size_poll_interval = 0.25
+        sidechannel_disabled = False
         retcode = None
 
         try:
@@ -466,31 +484,54 @@ class BaseEngine:
                 except subprocess.TimeoutExpired:
                     pass
 
-                # 沙箱体积旁路采样（每 250ms 轮询一次，一旦 stdout 出现真实百分比立即停止覆盖）
+                # 沙箱体积旁路采样（初始 250ms；单次遍历 >50ms 或文件数 >5000 退避至 1.5s；>20000 文件停扫保脉冲）
                 if (
                     on_progress is not None
                     and monitor_dest is not None
                     and archive_size > 0
+                    and not sidechannel_disabled
                 ):
                     now = time.monotonic()
-                    if now - last_size_poll >= 0.25:
+                    if now - last_size_poll >= size_poll_interval:
                         last_size_poll = now
                         with progress_lock:
                             use_sidechannel = not has_stdout_progress
                         if use_sidechannel:
-                            extracted_bytes = self._calc_dir_size(monitor_dest)
-                            est_pct = min(99, int(extracted_bytes / max(1, archive_size * 1.15) * 100))
-                            est_pct = max(0, est_pct)
-                            emit_pct = None
-                            with progress_lock:
-                                if not has_stdout_progress and est_pct != last_reported_pct:
-                                    last_reported_pct = est_pct
-                                    emit_pct = est_pct
-                            if emit_pct is not None:
-                                try:
-                                    on_progress(emit_pct)
-                                except Exception as cb_err:
-                                    logger.debug(f"旁路进度回调异常: {cb_err}")
+                            scan_t0 = time.monotonic()
+                            extracted_bytes, file_count, exceeded = self._calc_dir_size_with_stats(
+                                monitor_dest, max_files=20000
+                            )
+                            scan_elapsed = time.monotonic() - scan_t0
+                            if exceeded or file_count > 20000:
+                                sidechannel_disabled = True
+                                logger.debug(
+                                    f"沙箱文件数超过 20000 ({file_count})，停止体积旁路遍历以节省 I/O"
+                                )
+                                emit_pulse = False
+                                with progress_lock:
+                                    if not has_stdout_progress and last_reported_pct <= 0:
+                                        last_reported_pct = -1
+                                        emit_pulse = True
+                                if emit_pulse:
+                                    try:
+                                        on_progress(-1)
+                                    except Exception as cb_err:
+                                        logger.debug(f"旁路脉冲进度回调异常: {cb_err}")
+                            else:
+                                if scan_elapsed > 0.05 or file_count > 5000:
+                                    size_poll_interval = 1.5
+                                est_pct = min(99, int(extracted_bytes / max(1, archive_size * 1.15) * 100))
+                                est_pct = max(0, est_pct)
+                                emit_pct = None
+                                with progress_lock:
+                                    if not has_stdout_progress and est_pct != last_reported_pct:
+                                        last_reported_pct = est_pct
+                                        emit_pct = est_pct
+                                if emit_pct is not None:
+                                    try:
+                                        on_progress(emit_pct)
+                                    except Exception as cb_err:
+                                        logger.debug(f"旁路进度回调异常: {cb_err}")
 
             # 正常结束，等待流读取线程把缓冲数据读尽
             t_out.join(timeout=2.0)
@@ -688,6 +729,36 @@ class BandizipEngine(BaseEngine):
                 raise
 
         smallest = self._parse_smallest_member(result.stdout)
+        # bz.exe 不支持 `--` 开关终止符：对以 `-`/`@` 开头的成员名直接回退整包 t，避免开关注入歧义
+        if smallest and smallest.startswith(("-", "@")):
+            logger.debug(
+                f"Bandizip 最小成员 ({smallest}) 以开关前缀开头，回退整包 t 验证"
+            )
+            smallest = None
+        # bz l 不输出单成员加密标记：先对最小成员执行一次空密码探针，
+        # 若空密码即返回 0 说明该成员为明文（如混合加密包里的明文说明.txt），回退整包 bz t 防假阳性
+        if smallest:
+            empty_probe_cmd = [str(self.exe_path), "t", "-y", "-p:", archive_str, smallest]
+            empty_res = self._run_command(empty_probe_cmd, timeout=min(timeout, 30), task_id=task_id)
+            if empty_res.returncode == 0:
+                logger.debug(
+                    f"Bandizip 最小成员 ({smallest}) 空密码探针通过（明文未加密），回退整包 t 验证"
+                )
+                smallest = None
+            else:
+                try:
+                    self._classify_result(
+                        empty_res, archive_str, password_was_provided=False, password_used=""
+                    )
+                except (PasswordRequiredError, WrongPasswordError):
+                    # 确认为加密成员，保留定向快速验密
+                    pass
+                except ExtractionFailedError:
+                    logger.debug(
+                        f"Bandizip 最小成员 ({smallest}) 空密探针返回非密码错误，回退整包 t 验证"
+                    )
+                    smallest = None
+
         probed = (smallest, False)
         self._set_cached_probe(cache_key, probed)
         return probed
@@ -729,7 +800,7 @@ class BandizipEngine(BaseEngine):
             return False
 
         base_cmd = [str(self.exe_path), "t", "-y", pwd_flag, archive_str]
-        if smallest_member:
+        if smallest_member and not smallest_member.startswith(("-", "@")):
             targeted_cmd = base_cmd + [smallest_member]
             result = self._run_command(targeted_cmd, timeout=timeout, task_id=task_id)
             if result.returncode == 0:
@@ -865,13 +936,19 @@ class WinRAREngine(BaseEngine):
     _RAR_LT_NAME_RE = re.compile(r"^\s*(?:Name|名称|名稱)\s*:\s*(.+?)\s*$", re.IGNORECASE)
     _RAR_LT_TYPE_RE = re.compile(r"^\s*(?:Type|类型|類型)\s*:\s*(.+?)\s*$", re.IGNORECASE)
     _RAR_LT_SIZE_RE = re.compile(r"^\s*(?:Size|大小)\s*:\s*(\d+)\s*$", re.IGNORECASE)
+    _RAR_LT_FLAGS_RE = re.compile(r"^\s*(?:Flags|旗标|旗標|标志|標誌)\s*:\s*(.+?)\s*$", re.IGNORECASE)
     _RAR_L_ROW_RE = re.compile(
-        r"^\s*\*?\s*(\S+)\s+(\d+)\s+\d{2,4}[-/]\d{2}[-/]\d{2,4}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+?)\s*$"
+        r"^\s*(\*)?\s*(\S+)\s+(\d+)\s+\d{2,4}[-/]\d{2}[-/]\d{2,4}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+?)\s*$"
     )
 
     @classmethod
     def _parse_smallest_member(cls, stdout: str) -> Optional[str]:
-        """从 UnRAR/WinRAR 的 lt 或 l 列表输出中解析体积最小的常规文件路径。"""
+        """
+        从 UnRAR/WinRAR 的 lt 或 l 列表输出中解析体积最小的**已加密**非空常规文件路径：
+        - lt 模式仅选 Flags 含 encrypted / 加密 的常规文件；
+        - l 模式仅选带 `*` 加密标记的常规文件；
+        - 若无明确加密成员或选中成员名以 `-`/`@` 开头（规避 UnRAR 开关歧义），返回 None 回退整包 t。
+        """
         if not stdout:
             return None
 
@@ -880,14 +957,19 @@ class WinRAREngine(BaseEngine):
         cur_name: Optional[str] = None
         cur_type: Optional[str] = None
         cur_size: Optional[int] = None
+        cur_flags: Optional[str] = None
 
         def _flush() -> None:
-            if cur_name and cur_size is not None:
+            if cur_name and cur_size is not None and cur_size > 0:
                 is_dir = (
                     (cur_type is not None and any(k in cur_type for k in ("dir", "目录", "目錄")))
                     or cur_name.endswith(("/", "\\"))
                 )
-                if not is_dir:
+                is_encrypted = (
+                    cur_flags is not None
+                    and ("encrypted" in cur_flags.lower() or "加密" in cur_flags)
+                )
+                if not is_dir and is_encrypted:
                     lt_candidates.append((cur_size, cur_name))
 
         for line in stdout.splitlines():
@@ -897,6 +979,7 @@ class WinRAREngine(BaseEngine):
                 cur_name = m_name.group(1).strip()
                 cur_type = None
                 cur_size = None
+                cur_flags = None
                 continue
             if cur_name is None:
                 continue
@@ -911,20 +994,30 @@ class WinRAREngine(BaseEngine):
                 except ValueError:
                     pass
                 continue
+            m_flags = cls._RAR_LT_FLAGS_RE.match(line)
+            if m_flags:
+                cur_flags = m_flags.group(1).strip()
+                continue
         _flush()
 
         if lt_candidates:
-            lt_candidates.sort(key=lambda item: (item[0] == 0, item[0]))
-            return lt_candidates[0][1]
+            lt_candidates.sort(key=lambda item: item[0])
+            chosen = lt_candidates[0][1]
+            if chosen.startswith(("-", "@")):
+                return None
+            return chosen
 
-        # 2) 回退解析 l 表格列表
+        # 2) 回退解析 l 表格列表（仅选带 `*` 加密标记的常规非空文件）
         l_candidates: list[tuple[int, str]] = []
         for line in stdout.splitlines():
             m = cls._RAR_L_ROW_RE.match(line)
             if not m:
                 continue
-            attr, size_str, name = m.group(1), m.group(2), m.group(3).strip()
+            star, attr, size_str, name = m.group(1), m.group(2), m.group(3), m.group(4).strip()
             if not name:
+                continue
+            is_encrypted = bool(star) or ("*" in attr)
+            if not is_encrypted:
                 continue
             if "d" in attr.lower() or name.endswith(("/", "\\")):
                 continue
@@ -932,12 +1025,16 @@ class WinRAREngine(BaseEngine):
                 size = int(size_str)
             except ValueError:
                 continue
-            l_candidates.append((size, name))
+            if size > 0:
+                l_candidates.append((size, name))
 
         if not l_candidates:
             return None
-        l_candidates.sort(key=lambda item: (item[0] == 0, item[0]))
-        return l_candidates[0][1]
+        l_candidates.sort(key=lambda item: item[0])
+        chosen = l_candidates[0][1]
+        if chosen.startswith(("-", "@")):
+            return None
+        return chosen
 
     def _select_cli_exe(self, archive_path: Path) -> tuple[str, bool]:
         """对 .rar / RAR 魔数优先选择同目录 UnRAR.exe，其余走 WinRAR.exe。"""
@@ -1053,10 +1150,11 @@ class WinRAREngine(BaseEngine):
             return False
 
         base_cmd = self._build_cli_cmd(exe, use_unrar, "t", ["-y", pwd_flag, archive_str])
-        if smallest_member:
+        is_enc_zip = _is_encrypted_zip(archive_path)
+        if smallest_member and not smallest_member.startswith(("-", "@")):
             targeted_cmd = base_cmd + [smallest_member]
             result = self._run_command(targeted_cmd, timeout=timeout, task_id=task_id)
-            if result.returncode in (0, 1):
+            if result.returncode == 0 or (result.returncode == 1 and not is_enc_zip):
                 return True
             try:
                 self._classify_exit_code(result, archive_str, pw_provided, password or "")
@@ -1067,7 +1165,7 @@ class WinRAREngine(BaseEngine):
                     f"WinRAR 定向成员验密返回非密码错误 ({smallest_member})，降级执行整包 t 验证"
                 )
                 fallback_res = self._run_command(base_cmd, timeout=timeout, task_id=task_id)
-                if fallback_res.returncode in (0, 1):
+                if fallback_res.returncode == 0 or (fallback_res.returncode == 1 and not is_enc_zip):
                     return True
                 try:
                     self._classify_exit_code(
@@ -1079,7 +1177,7 @@ class WinRAREngine(BaseEngine):
             return False
 
         result = self._run_command(base_cmd, timeout=timeout, task_id=task_id)
-        if result.returncode in (0, 1):
+        if result.returncode == 0 or (result.returncode == 1 and not is_enc_zip):
             return True
         try:
             self._classify_exit_code(result, archive_str, pw_provided, password or "")
@@ -1189,22 +1287,22 @@ class WinRAREngine(BaseEngine):
                 raise PasswordRequiredError(
                     archive_str,
                     f"WinRAR exit code {code}: 压缩包已加密需要密码 | {result.stderr or ''}")
+        if code in (1, 10) and _is_encrypted_zip(archive_str):
+            if pw_provided:
+                raise WrongPasswordError(
+                    archive_str,
+                    password_used,
+                    f"WinRAR exit code {code}: 加密 ZIP 归档密码错误 | {result.stderr or result.stdout or ''}",
+                )
+            raise PasswordRequiredError(
+                archive_str,
+                f"WinRAR exit code {code}: 加密 ZIP 归档需要密码 | {result.stderr or result.stdout or ''}",
+            )
         if code == 1:
             logger.warning(
                 "WinRAR 警告 (exit=%d): %s | %s",
                 code, archive_str, (result.stderr or result.stdout or ""))
             return
-        if code == 10 and _is_encrypted_zip(archive_str):
-            if pw_provided:
-                raise WrongPasswordError(
-                    archive_str,
-                    password_used,
-                    f"WinRAR exit code 10: 加密 ZIP 归档密码错误 | {result.stderr or result.stdout or ''}",
-                )
-            raise PasswordRequiredError(
-                archive_str,
-                f"WinRAR exit code 10: 加密 ZIP 归档需要密码 | {result.stderr or result.stdout or ''}",
-            )
         if code in (3, 5, 6, 7, 8, 9, 10, 12, 13, 255):
             raise ExtractionFailedError(
                 archive_str, code,
@@ -1213,13 +1311,35 @@ class WinRAREngine(BaseEngine):
         BaseEngine._classify_result(result, archive_str, pw_provided, password_used)
 
     def supports_repair_for(self, archive: str | Path) -> bool:
-        """WinRAR r 仅支持修复 RAR/ZIP 归档，对 .7z 等格式直接跳过，避免长时间无效盲扫。"""
+        """
+        WinRAR r 仅支持修复偏移 0 的 RAR/ZIP 归档：
+        - 拦截已知媒体载体头（JPEG/PNG/GIF/BMP/WebP/MP4 ftyp/MKV），堵死链 ② _renamed.zip 绕过；
+        - 拦截偏移 > 0 图种及非 RAR/ZIP 魔数（如 .7z 等）；
+        - 保留头部轻微损坏的 .rar / .zip 文件修复能力。
+        """
         archive_path = Path(archive)
-        if archive_path.suffix.lower() in {".rar", ".zip"}:
-            return True
+        if not archive_path.is_file():
+            return False
+
         try:
-            from core.sandbox import detect_archive_type
-            return detect_archive_type(archive_path) in {".rar", ".zip"}
+            from core.sandbox import _is_media_carrier_header, detect_embedded_archive
+
+            with open(archive_path, "rb") as f:
+                header = f.read(16)
+            if header and (
+                _is_media_carrier_header(header)
+                or header.startswith(b"\x1a\x45\xdf\xa3")  # MKV / EBML
+            ):
+                return False
+
+            emb_ext, emb_offset = detect_embedded_archive(archive_path)
+            if emb_offset > 0:
+                return False
+            if emb_ext not in {None, ".rar", ".zip"}:
+                return False
+            if emb_ext in {".rar", ".zip"}:
+                return True
+            return archive_path.suffix.lower() in {".rar", ".zip"}
         except Exception:
             return False
 
@@ -1401,8 +1521,9 @@ class SevenZipEngine(BaseEngine):
     @staticmethod
     def _parse_slt_smallest_member(stdout: str) -> Optional[str]:
         """
-        解析 `7z l -slt` 输出块中的 `Path = ...`、`Size = ...`、`Folder = -`，
-        返回体积最小的非空常规文件路径；无有效候选时返回 None。
+        解析 `7z l -slt` 输出块中的 `Path = ...`、`Size = ...`、`Folder = -`、`Encrypted = +`，
+        仅从已加密 (`Encrypted == "+"`) 的非空常规文件中返回体积最小的成员路径；
+        若无加密成员则返回 None（回退整包 t，防止混合加密包中明文说明文件引发假阳性）。
         """
         if not stdout:
             return None
@@ -1419,6 +1540,7 @@ class SevenZipEngine(BaseEngine):
         cur_size: Optional[int] = None
         cur_folder: Optional[str] = None
         cur_attr: Optional[str] = None
+        cur_encrypted: Optional[str] = None
         is_archive_header = False
 
         def _flush() -> None:
@@ -1432,6 +1554,8 @@ class SevenZipEngine(BaseEngine):
                 attr_head = cur_attr.split()[0].lower()
                 if "d" in attr_head:
                     return
+            if cur_encrypted != "+":
+                return
             if cur_size > 0:
                 candidates.append((cur_size, cur_path))
 
@@ -1443,6 +1567,7 @@ class SevenZipEngine(BaseEngine):
                 cur_size = None
                 cur_folder = None
                 cur_attr = None
+                cur_encrypted = None
                 is_archive_header = False
                 continue
 
@@ -1458,6 +1583,7 @@ class SevenZipEngine(BaseEngine):
                     cur_size = None
                     cur_folder = None
                     cur_attr = None
+                    cur_encrypted = None
                     is_archive_header = False
                 cur_path = val
             elif key == "Type":
@@ -1471,6 +1597,8 @@ class SevenZipEngine(BaseEngine):
                     cur_size = None
             elif key == "Attributes":
                 cur_attr = val
+            elif key == "Encrypted":
+                cur_encrypted = val
 
         _flush()
         if not candidates:
@@ -1554,7 +1682,7 @@ class SevenZipEngine(BaseEngine):
             return res
 
         if header_encrypted:
-            cmd = [self.exe_path, "l", "-slt", pwd_flag, archive_str]
+            cmd = [self.exe_path, "l", "-slt", pwd_flag, "--", archive_str]
             result = _run_with_polyglot_retry(cmd, insert_idx=3)
             if result.returncode == 0:
                 return True
@@ -1564,7 +1692,7 @@ class SevenZipEngine(BaseEngine):
                 return False
             return False
 
-        base_cmd = [self.exe_path, "t", "-y", pwd_flag, archive_str]
+        base_cmd = [self.exe_path, "t", "-y", pwd_flag, "--", archive_str]
         if smallest_member:
             targeted_cmd = base_cmd + [smallest_member]
             result = _run_with_polyglot_retry(targeted_cmd, insert_idx=3)

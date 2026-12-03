@@ -1,13 +1,13 @@
 """40px 自绘标题栏。
 
 - 左侧：应用图标 + 应用名（12px 次要文字色）；
-- 右侧：最小化 / 最大化-还原 / 关闭三个自绘按钮；
+- 右侧：最小化 / 最大化-还原 / 关闭三个自绘按钮（颜色全部读取 Tokens，无硬编码色值）；
 - 按住标题栏调用 startSystemMove()，保留 Windows 贴边分屏；
 - 双击切换最大化。
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
@@ -54,14 +54,14 @@ class CaptionButton(QPushButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if hovered or pressed:
             if is_close:
-                bg = QColor("#C42B1C" if not pressed else "#A92716")
+                bg = QColor(theme.caption_close_pressed if pressed else theme.caption_close_hover)
             else:
                 bg = QColor(theme.control_pressed if pressed else theme.caption_hover)
             p.fillRect(self.rect(), bg)
 
-        # 前景
+        # 前景：关闭红底悬停/按下时强制高对比白，其余读取 theme.text2
         if is_close and (hovered or pressed):
-            color = QColor("#FFFFFF")
+            color = QColor(Qt.GlobalColor.white)
         else:
             color = QColor(theme.text2)
 
@@ -76,16 +76,16 @@ class CaptionButton(QPushButton):
         s = 5.0  # 半边长（10px 图形）
 
         if self._kind == "minimize":
-            p.drawLine(int(cx - s), int(cy), int(cx + s), int(cy))
+            p.drawLine(QPointF(cx - s, cy), QPointF(cx + s, cy))
         elif self._kind == "maximize":
-            p.drawRect(int(cx - s), int(cy - s), int(s * 2), int(s * 2))
+            p.drawRect(QRectF(cx - s, cy - s, s * 2.0, s * 2.0))
         elif self._kind == "restore":
-            p.drawRect(int(cx - s), int(cy - s + 2), int(s * 2 - 2), int(s * 2 - 2))
-            p.drawLine(int(cx - s + 2), int(cy - s), int(cx + s), int(cy - s))
-            p.drawLine(int(cx + s), int(cy - s), int(cx + s), int(cy + s - 2))
+            p.drawRect(QRectF(cx - s, cy - s + 2.0, s * 2.0 - 2.0, s * 2.0 - 2.0))
+            p.drawLine(QPointF(cx - s + 2.0, cy - s), QPointF(cx + s, cy - s))
+            p.drawLine(QPointF(cx + s, cy - s), QPointF(cx + s, cy + s - 2.0))
         elif self._kind == "close":
-            p.drawLine(int(cx - s), int(cy - s), int(cx + s), int(cy + s))
-            p.drawLine(int(cx + s), int(cy - s), int(cx - s), int(cy + s))
+            p.drawLine(QPointF(cx - s, cy - s), QPointF(cx + s, cy + s))
+            p.drawLine(QPointF(cx + s, cy - s), QPointF(cx - s, cy + s))
         p.end()
 
 

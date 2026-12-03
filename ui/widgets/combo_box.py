@@ -2,11 +2,12 @@
 
 原生 QComboBox 箭头由 style 绘制，QSS 无法可靠着色/缩放（审计问题 #4），
 因此在右侧叠一个透明命中区的自绘 chevron，点击仍然落在 drop-down 区域。
+采用 QPointF + QPainterPath 浮点绘制，彻底消除高分屏下的左右截断不对称。
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPainter, QPaintEvent
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPaintEvent
 from PySide6.QtWidgets import QComboBox, QWidget
 
 from ui.theme.theme_manager import get_current_theme
@@ -17,7 +18,7 @@ _RIGHT_OFFSET = 10
 
 
 class _Chevron(QWidget):
-    """只负责画一个向下的小箭头。"""
+    """只负责画一个对称的向下小箭头。"""
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
@@ -49,8 +50,12 @@ class _Chevron(QWidget):
         cy = self.height() / 2.0
         half_w = 3.5
         half_h = 2.0
-        p.drawLine(int(cx - half_w), int(cy - half_h), int(cx), int(cy + half_h))
-        p.drawLine(int(cx), int(cy + half_h), int(cx + half_w), int(cy - half_h))
+
+        path = QPainterPath()
+        path.moveTo(QPointF(cx - half_w, cy - half_h))
+        path.lineTo(QPointF(cx, cy + half_h))
+        path.lineTo(QPointF(cx + half_w, cy - half_h))
+        p.drawPath(path)
         p.end()
 
     def enterEvent(self, event):  # noqa: N802

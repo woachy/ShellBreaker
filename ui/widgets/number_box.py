@@ -1,13 +1,14 @@
 """Fluent 数字步进框 (NumberBox)。
 
 不用原生 UpDownArrows（点击目标小、样式不可控），改为：
-- QSpinBox 关闭原生按钮（NoButtons）；
-- 右侧两个 16x13 自绘步进按钮，键盘上下键仍然可用。
+- QSpinBox 关闭原生按钮（NoButtons），右内边距统一由全局 qss.py 提供；
+- 右侧两个 17x13 自绘步进按钮，采用 QPointF + QPainterPath 浮点绘制消除高分屏不对称，
+  键盘上下键仍然可用。
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPainter, QPaintEvent
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPaintEvent
 from PySide6.QtWidgets import QAbstractSpinBox, QPushButton, QSpinBox, QWidget
 
 from ui.theme.theme_manager import get_current_theme
@@ -54,12 +55,16 @@ class _StepButton(QPushButton):
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
 
+        path = QPainterPath()
         if self._direction > 0:
-            p.drawLine(int(cx - half_w), int(cy + half_h), int(cx), int(cy - half_h))
-            p.drawLine(int(cx), int(cy - half_h), int(cx + half_w), int(cy + half_h))
+            path.moveTo(QPointF(cx - half_w, cy + half_h))
+            path.lineTo(QPointF(cx, cy - half_h))
+            path.lineTo(QPointF(cx + half_w, cy + half_h))
         else:
-            p.drawLine(int(cx - half_w), int(cy - half_h), int(cx), int(cy + half_h))
-            p.drawLine(int(cx), int(cy + half_h), int(cx + half_w), int(cy - half_h))
+            path.moveTo(QPointF(cx - half_w, cy - half_h))
+            path.lineTo(QPointF(cx, cy + half_h))
+            path.lineTo(QPointF(cx + half_w, cy - half_h))
+        p.drawPath(path)
         p.end()
 
 
@@ -82,7 +87,6 @@ class NumberBox(QSpinBox):
         self.setFixedSize(124, 32)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.setStyleSheet("QSpinBox { padding-right: 24px; }")
 
         self._btn_up = _StepButton(1, self)
         self._btn_down = _StepButton(-1, self)

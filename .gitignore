@@ -1,6 +1,9 @@
-# 构建产物
+# 构建产物与原地更新临时文件
 build/
 dist/
+*.exe.old
+*.exe.new
+*.exe.part
 
 # 本地验证脚本与截图（非产品代码）
 .ui-plan/
@@ -21,6 +24,9 @@ __pycache__/
 .venv/
 venv/
 env/
+.pytest_cache/
+.coverage
+.ruff_cache/
 
 # IDE / 编辑器
 .vscode/

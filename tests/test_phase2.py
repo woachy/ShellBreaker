@@ -232,6 +232,8 @@ class TestSameVolumeSandboxAndZeroCopyDelivery:
     def test_cleanup_sandbox_and_clean_all_container_lifecycle(self, tmp_path, monkeypatch):
         fallback_root = tmp_path / "fallback_root"
         monkeypatch.setattr(sandbox_mod, "SANDBOX_ROOT", fallback_root)
+        monkeypatch.setattr(SandboxManager, "_active_sandboxes", {})
+        monkeypatch.setattr(SandboxManager, "_used_containers", set())
 
         mgr = SandboxManager()
         target_dir = tmp_path / "drive_sim" / "downloads"
@@ -255,10 +257,22 @@ class TestSameVolumeSandboxAndZeroCopyDelivery:
         assert not sb2.exists()
         assert not container.exists()
 
-        # clean_all：清理所有追踪沙箱并回收空容器
+        # clean_all：活跃沙箱严格受保护不被误删；仅清理非活跃残留沙箱并在清空后回收空容器
         sb3 = mgr.create_sandbox("task_gamma", target_dir=target_dir)
         sb4 = mgr.create_sandbox("task_delta", target_dir=target_dir)
+        stale_sb = container / "stale_orphan_task"
+        stale_sb.mkdir(parents=True, exist_ok=True)
+        (stale_sb / "leftover.txt").write_text("stale", encoding="utf-8")
         assert container.is_dir()
+        removed_while_active = mgr.clean_all()
+        assert removed_while_active == 1
+        assert not stale_sb.exists()
+        assert sb3.exists()
+        assert sb4.exists()
+        assert container.is_dir()
+
+        # 模拟进程异常退出遗留（不再处于活跃集合）后，clean_all 清理全部残留并回收空容器
+        SandboxManager._active_sandboxes.clear()
         removed = mgr.clean_all()
         assert removed == 2
         assert not sb3.exists()
@@ -782,6 +796,9 @@ class TestFastPrecheckEngineAndPipeline:
             cmds.append(list(cmd))
             if cmd[1] == "l":
                 return subprocess.CompletedProcess(cmd, 0, list_stdout, "")
+            # 最小成员空密码探针：确认 sub/tiny.txt 确为加密成员
+            if cmd[1] == "t" and "-p:" in cmd and cmd[-1] == "sub/tiny.txt":
+                return subprocess.CompletedProcess(cmd, 2, "", "Enter password")
             # 定向成员测试：错密返回 False
             if cmd[1] == "t" and "-p:wrong" in cmd and cmd[-1] == "sub/tiny.txt":
                 return subprocess.CompletedProcess(cmd, 2, "", "Wrong password")
@@ -849,9 +866,9 @@ class TestFastPrecheckEngineAndPipeline:
         norm_arch.write_bytes(b"Rar!\x1a\x07\x01\x00norm")
         lt_stdout = (
             "Name: folder_a\nType: Directory\nSize: 0\n\n"
-            "Name: zero.dat\nType: File\nSize: 0\n\n"
-            "Name: big_video.mp4\nType: File\nSize: 99999999\n\n"
-            "Name: docs\\small.nfo\nType: File\nSize: 256\n\n"
+            "Name: zero.dat\nType: File\nSize: 0\nFlags: encrypted\n\n"
+            "Name: big_video.mp4\nType: File\nSize: 99999999\nFlags: encrypted\n\n"
+            "Name: docs\\small.nfo\nType: File\nSize: 256\nFlags: encrypted\n\n"
         )
         norm_cmds: list[list[str]] = []
 

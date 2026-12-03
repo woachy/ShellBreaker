@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -14,6 +15,21 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("ShellBreaker.PasswordManager")
+
+_ENCODING_SCORE_MAX_CHARS = 64 * 1024
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """原子替换文件，带 3 次短退避重试 (0.02s, 0.05s) 以抵御 Windows 杀软瞬时占用锁。"""
+    delays = (0.02, 0.05)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError:
+            if attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
 
 # 密码文本提取前缀与内嵌正则
 PREFIX_PATTERN = re.compile(
@@ -230,10 +246,10 @@ def read_text_safe(file_path: Path | str) -> str:
     if len(candidates) == 1:
         return next(iter(candidates.values()))
 
-    # 3. 两者均能无报错解码：结合领域关键词、可读字符与私用区/乱码惩罚综合打分
+    # 3. 两者均能无报错解码：结合领域关键词、可读字符与私用区/乱码惩罚综合打分（采样截断至前 64KB）
     #    同分时默认优先选用 gb18030（简体中文 Windows 密码本主流编码）
-    gb_score = round(_score_decoded_text(candidates["gb18030"]), 6)
-    big5_score = round(_score_decoded_text(candidates["big5"]), 6)
+    gb_score = round(_score_decoded_text(candidates["gb18030"][:_ENCODING_SCORE_MAX_CHARS]), 6)
+    big5_score = round(_score_decoded_text(candidates["big5"][:_ENCODING_SCORE_MAX_CHARS]), 6)
     if gb_score >= big5_score:
         return candidates["gb18030"]
     return candidates["big5"]
@@ -503,6 +519,7 @@ class PasswordManager:
                 self._file = Path(__file__).resolve().parent / "passwords.json"
             self._cache: list[dict[str, Any]] = []
             self._loaded = False
+            self._file_stat: tuple[str, int, int] | None = None
             self._initialized = True
 
     # ---------- 内部方法 ----------
@@ -565,13 +582,23 @@ class PasswordManager:
         self.reload()
 
     def reload(self):
-        """强制从磁盘重新加载密码库并按频率降序重排。"""
+        """从磁盘重新加载密码库并按频率降序重排（文件 (mtime_ns, size) 未变化时跳过重解析）。"""
         with self._lock:
             if not self._file.exists():
                 self._cache = []
                 self._loaded = True
+                self._file_stat = None
                 logger.debug("密码库文件不存在，初始化为空列表")
                 return
+            current_stat: tuple[str, int, int] | None = None
+            try:
+                st = self._file.stat()
+                current_stat = (str(self._file), st.st_mtime_ns, st.st_size)
+                if self._loaded and self._file_stat == current_stat:
+                    return
+            except OSError:
+                current_stat = None
+
             try:
                 with open(self._file, "r", encoding="utf-8") as f:
                     raw = json.load(f)
@@ -586,11 +613,24 @@ class PasswordManager:
                 self._cache = [item for item in self._cache if item.get("password") and str(item.get("password")).strip()]
                 self._sort_cache()
                 self._loaded = True
+                self._file_stat = current_stat
                 logger.info(f"密码库已加载，共 {len(self._cache)} 条记录")
             except (json.JSONDecodeError, ValueError) as e:
-                logger.warning(f"密码库文件损坏 ({e})，降级为空列表")
+                backup_path = self._file.with_name(
+                    f"{self._file.name}.corrupt.{int(time.time())}.bak"
+                )
+                try:
+                    shutil.copy2(self._file, backup_path)
+                    logger.warning(
+                        f"密码库文件损坏 ({e})，已备份原文件至 {backup_path} 并降级为空列表"
+                    )
+                except OSError as bak_err:
+                    logger.warning(
+                        f"密码库文件损坏 ({e})，备份失败 ({bak_err})，降级为空列表"
+                    )
                 self._cache = []
                 self._loaded = True
+                self._file_stat = current_stat
 
     def _persist(self):
         """将当前缓存排序后原子写回 JSON 文件（铁律三：ensure_ascii=False + utf-8）。"""
@@ -611,7 +651,12 @@ class PasswordManager:
                     json.dump(self._cache, f, ensure_ascii=False, indent=2)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp_path, self._file)
+                _replace_with_retry(tmp_path, self._file)
+                try:
+                    st = self._file.stat()
+                    self._file_stat = (str(self._file), st.st_mtime_ns, st.st_size)
+                except OSError:
+                    self._file_stat = None
             except Exception:
                 if tmp_path is not None and tmp_path.exists():
                     try:

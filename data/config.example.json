@@ -24,5 +24,8 @@
   ],
   "enable_watch_folder": false,
   "watch_folder_path": "",
-  "theme": "light"
+  "theme": "light",
+  "auto_check_update": true,
+  "update_mirror_prefix": "",
+  "ignored_update_version": ""
 }

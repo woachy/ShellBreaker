@@ -1,12 +1,13 @@
 """解压进度与绿格折叠组件 (ExtractionProgressWidget)。
 
-符合 V2 Fluent 设计体系（适配浅色/深色主题）：
+符合 V2/V3 设计体系（适配全部经典与莫奈主题，零硬编码色值）：
 - 左侧已完成层绿格区：
   - completed_count <= 0：不绘制、不占宽；
-  - 1 <= completed_count <= max_green_cells：横向绘制等量绿色小方块 (10x14, r=2, gap=3)；
+  - 1 <= completed_count <= max_green_cells：横向绘制等量柔和绿格 (10x14, r=2, gap=3)；
   - completed_count > max_green_cells：折叠收敛为「1 个绿格 + × N」加粗文本。
 - 右侧当前层进度条区：
-  - 圆角槽 (h=14, r=4) + 蓝色进度条 (#3B82F6)，支持不确定态往返滑块动画；
+  - 圆角槽 (h=14, r=4) + 主题协调进度条（读取 theme.progress_bar / progress_cell / progress_track），
+    支持不确定态往返滑块动画；
   - 右侧定宽 36px 右对齐紧凑文字（45% / 100% / 等待 / 中止 / 失败 / 跳过）。
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, 
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from ui.theme.theme_manager import get_current_theme
+from ui.theme.tokens import Tokens
 
 # 几何常量（逻辑像素）
 _PAD_LEFT = 12.0
@@ -35,26 +37,8 @@ _TEXT_GAP = 6.0
 _PERCENT_TEXT_W = 36.0
 _MIN_TRACK_W = 24.0
 
-# 语义色常量（浅色 / 深色）
-_GREEN_CELL = "#10B981"
-_GREEN_TEXT_LIGHT = "#059669"
-_GREEN_TEXT_DARK = "#34D399"
-_BLUE_FILL = "#3B82F6"
-_SUCCESS_FILL = "#10B981"
-_FAIL_FILL_LIGHT = "#EF4444"
-_FAIL_FILL_DARK = "#F87171"
-_MUTED_FILL_LIGHT = "#9CA3AF"
-_MUTED_FILL_DARK = "#6B7280"
-_TRACK_LIGHT = "#E5E7EB"
-_TRACK_DARK = "#374151"
-
 _ANIM_INTERVAL_MS = 30
 _ANIM_STEP = 0.032
-
-
-def _is_dark_theme() -> bool:
-    theme = get_current_theme()
-    return "dark" in (theme.name or "").lower()
 
 
 class ExtractionProgressWidget(QWidget):
@@ -206,22 +190,21 @@ class ExtractionProgressWidget(QWidget):
         pct = max(0, min(100, self._current_percent))
         return f"{pct}%"
 
-    def _bar_fill_color(self, dark: bool) -> QColor:
+    def _bar_fill_color(self, theme: Tokens) -> QColor:
         term = self._terminal_state
         if term:
             if term.startswith("成功"):
-                return QColor(_SUCCESS_FILL)
+                return QColor(theme.progress_cell or theme.success)
             if term.startswith("失败"):
-                return QColor(_FAIL_FILL_DARK if dark else _FAIL_FILL_LIGHT)
-            return QColor(_MUTED_FILL_DARK if dark else _MUTED_FILL_LIGHT)
-        return QColor(_BLUE_FILL)
+                return QColor(theme.danger)
+            return QColor(theme.text3 if theme.is_dark else theme.neutral)
+        return QColor(theme.progress_bar or theme.accent)
 
-    def _right_text_color(self, dark: bool) -> QColor:
-        theme = get_current_theme()
+    def _right_text_color(self, theme: Tokens) -> QColor:
         term = self._terminal_state
         if term:
             if term.startswith("成功"):
-                return QColor(_GREEN_TEXT_DARK if dark else _GREEN_TEXT_LIGHT)
+                return QColor(theme.success)
             if term.startswith("失败") or "中止" in term:
                 return QColor(theme.danger)
             if "跳过" in term:
@@ -234,7 +217,7 @@ class ExtractionProgressWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        dark = _is_dark_theme()
+        theme = get_current_theme()
         w = float(self.width())
         h = float(self.height())
         cy = h / 2.0
@@ -245,9 +228,9 @@ class ExtractionProgressWidget(QWidget):
 
         # 1. 左侧已完成层绿格区
         if self._completed_count > 0:
-            green_color = QColor(_GREEN_CELL)
+            cell_color = QColor(theme.progress_cell or theme.success)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(green_color)
+            p.setBrush(cell_color)
 
             if self._completed_count <= self._max_green_cells:
                 for i in range(self._completed_count):
@@ -275,7 +258,7 @@ class ExtractionProgressWidget(QWidget):
                 count_text = f"× {self._completed_count}"
                 fm = QFontMetricsF(count_font)
                 text_w = fm.horizontalAdvance(count_text)
-                p.setPen(QColor(_GREEN_TEXT_DARK if dark else _GREEN_TEXT_LIGHT))
+                p.setPen(QColor(theme.success))
                 p.drawText(
                     QRectF(x, 0.0, text_w + 2.0, h),
                     int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -296,10 +279,10 @@ class ExtractionProgressWidget(QWidget):
         track_path.addRoundedRect(track_rect, _TRACK_RADIUS, _TRACK_RADIUS)
 
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(_TRACK_DARK if dark else _TRACK_LIGHT))
+        p.setBrush(QColor(theme.progress_track or theme.divider))
         p.drawPath(track_path)
 
-        fill_color = self._bar_fill_color(dark)
+        fill_color = self._bar_fill_color(theme)
         p.save()
         p.setClipPath(track_path)
         p.setBrush(fill_color)
@@ -333,7 +316,7 @@ class ExtractionProgressWidget(QWidget):
         pct_font.setPixelSize(11)
         pct_font.setBold(bool(self._terminal_state and self._terminal_state.startswith("成功")))
         p.setFont(pct_font)
-        p.setPen(self._right_text_color(dark))
+        p.setPen(self._right_text_color(theme))
         p.drawText(
             QRectF(label_x, 0.0, _PERCENT_TEXT_W, h),
             int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),

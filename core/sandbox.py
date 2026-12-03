@@ -19,7 +19,7 @@ import zipfile
 import zlib
 from ctypes import wintypes
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence, Union
 
 from core.exceptions import SandboxError
 
@@ -48,11 +48,14 @@ KNOWN_ARCHIVE_EXTS = {
 # 受保护的终点程序白名单：无论内部结构为何，绝对禁止当作压缩包拆解
 PROTECTED_ENDPOINT_EXTS = frozenset({".apk", ".exe", ".msi"})
 
-# 常见伪装后缀白名单
+# 系统元数据目录白名单（如 macOS 压缩包附带的 __MACOSX，不视为业务原生目录且提权时自动清理）
+SYSTEM_METADATA_DIRS = frozenset({"__MACOSX"})
+
+# 常见伪装后缀白名单（不含 .iso：独立镜像保留在 KNOWN_ARCHIVE_EXTS 中，不在嵌套层被当作伪装包改名拆毁）
 POTENTIAL_DISGUISE_EXTS = frozenset({
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp",
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv",
-    ".pdf", ".bin", ".dat", ".iso", ".bak",
+    ".pdf", ".bin", ".dat", ".bak",
 })
 
 # 说明与元数据配件文件后缀（允许附带在大文件旁，不破坏孤儿形态）
@@ -100,12 +103,57 @@ def send_to_recycle_bin(file_path: Path | str) -> bool:
         return False
 
 
+def _safe_entry_is_file(entry: Union[os.DirEntry, Path]) -> bool:
+    """兼容 os.DirEntry 与 Path 的文件判断，异常安全。"""
+    try:
+        return entry.is_file()
+    except OSError:
+        return False
+
+
+def _has_primary_numeric_volume(
+    stem: str,
+    width: int,
+    parent: Optional[Path] = None,
+    siblings: Optional[Sequence[Union[os.DirEntry, Path]]] = None,
+) -> bool:
+    """检查同目录或 siblings 中是否存在与纯数字后缀等宽的首卷（如 stem.001，忽略大小写）。"""
+    if width < 1:
+        return False
+    expected_name = f"{stem}.{'0' * (width - 1)}1"
+    expected_lower = expected_name.lower()
+
+    if siblings is not None:
+        for entry in siblings:
+            if not _safe_entry_is_file(entry):
+                continue
+            if entry.name.lower() == expected_lower:
+                return True
+        return False
+
+    if parent is None:
+        return False
+    try:
+        if not parent.is_dir():
+            return False
+        if (parent / expected_name).is_file():
+            return True
+        if os.name != "nt":
+            with os.scandir(parent) as it:
+                for entry in it:
+                    if _safe_entry_is_file(entry) and entry.name.lower() == expected_lower:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
 def is_primary_part(filename: str) -> bool:
-    """判断文件是否为主/首卷分卷（part1/part01 或 .001 / .7z.001 / .zip.001）。"""
+    """判断文件是否为主/首卷分卷（part1/part01 或 .001 / .7z.001 / .zip.001 / .rar.001 / .tar.001）。"""
     m_rar = re.search(r"\.part(\d+)\.rar$", filename, re.IGNORECASE)
     if m_rar:
         return int(m_rar.group(1)) == 1
-    m_split = re.search(r"\.(?:7z|zip)\.(\d+)$", filename, re.IGNORECASE)
+    m_split = re.search(r"\.(?:7z|zip|rar|tar)\.(\d+)$", filename, re.IGNORECASE)
     if m_split:
         return int(m_split.group(1)) == 1
     m_gen = re.search(r"\.(\d{3,})$", filename, re.IGNORECASE)
@@ -114,27 +162,51 @@ def is_primary_part(filename: str) -> bool:
     return False
 
 
-def is_secondary_volume(filename: str) -> bool:
-    """判断文件是否为非首卷分卷（part02+ 或 .002+ 或经典 .r00+ / .z01+）。"""
-    m_part = re.search(r"\.part(\d+)\.rar$", filename, re.IGNORECASE)
+def is_secondary_volume(
+    filename: Union[str, Path],
+    siblings: Optional[Sequence[Union[os.DirEntry, Path]]] = None,
+) -> bool:
+    """
+    判断文件是否为非首卷分卷（part02+ / .7z.002+ / .zip.002+ / .rar.002+ / .tar.002+ / .r00+ / .z01+ / 纯数字 .002+）。
+    - 显式复合分卷始终返回 True；
+    - 无 .7z/.zip/.rar/.tar 前导的纯数字后缀：
+      * 无目录上下文的纯文件名字符串且未传 siblings 时，保持旧行为 int(digits) > 1；
+      * 传入 Path / 含父目录路径 / 提供 siblings 时，仅当同目录存在等宽首卷 (.00...1) 时才返回 True，
+        避免误把独立数字伪装包（如 福利.666、合集.2025）当作次卷跳过。
+    """
+    name = filename.name if isinstance(filename, Path) else os.path.basename(filename)
+
+    m_part = re.search(r"\.part(\d+)\.rar$", name, re.IGNORECASE)
     if m_part:
         return int(m_part.group(1)) > 1
-    m_num = re.search(r"\.(?:7z|zip)\.(\d+)$", filename, re.IGNORECASE)
+    m_num = re.search(r"\.(?:7z|zip|rar|tar)\.(\d+)$", name, re.IGNORECASE)
     if m_num:
         return int(m_num.group(1)) > 1
-    m_gen = re.search(r"\.(\d{3,})$", filename, re.IGNORECASE)
-    if m_gen:
-        return int(m_gen.group(1)) > 1
-    m_classic = re.search(r"\.[rz]\d{2,}$", filename, re.IGNORECASE)
+    m_classic = re.search(r"\.[rz]\d{2,}$", name, re.IGNORECASE)
     if m_classic:
         return True
+
+    m_gen = re.match(r"^(.*)\.(\d{3,})$", name, re.IGNORECASE)
+    if m_gen:
+        stem, digits = m_gen.group(1), m_gen.group(2)
+        if int(digits) <= 1:
+            return False
+        if isinstance(filename, str) and not os.path.dirname(filename) and siblings is None:
+            return True
+        parent = (
+            filename.parent
+            if isinstance(filename, Path)
+            else (Path(filename).parent if os.path.dirname(filename) else None)
+        )
+        return _has_primary_numeric_volume(stem, len(digits), parent=parent, siblings=siblings)
+
     return False
 
 
 def get_part_group(src_path: str | Path) -> list[Path]:
     """
-    查找与给定分卷文件同组的所有分卷文件（支持 .partN.rar 任意补零、.7z.001 / .zip.001、
-    通用数字分卷 .001 / .002，以及经典分卷 .rar/.r00 / .zip/.z01）。
+    查找与给定分卷文件同组的所有分卷文件（支持 .partN.rar 任意补零、.7z.001 / .zip.001 / .rar.001 / .tar.001、
+    通用等宽纯数字分卷 .001 / .002（需同目录确有 00...1 首卷），以及经典分卷 .rar/.r00 / .zip/.z01）。
     """
     src = Path(src_path).resolve()
     if not src.parent.exists():
@@ -151,8 +223,8 @@ def get_part_group(src_path: str | Path) -> list[Path]:
         except OSError:
             return [src]
 
-    # 2. 匹配 .7z.001 / .zip.001 分卷
-    m_split = re.match(r"^(.*)\.(7z|zip)\.\d+$", src.name, re.IGNORECASE)
+    # 2. 匹配 .7z.001 / .zip.001 / .rar.001 / .tar.001 分卷
+    m_split = re.match(r"^(.*)\.(7z|zip|rar|tar)\.\d+$", src.name, re.IGNORECASE)
     if m_split:
         base = re.escape(m_split.group(1))
         ext = re.escape(m_split.group(2))
@@ -163,11 +235,15 @@ def get_part_group(src_path: str | Path) -> list[Path]:
         except OSError:
             return [src]
 
-    # 3. 匹配通用纯数字分卷 .001, .002 等
+    # 3. 匹配通用纯数字分卷 .001, .002 等（严格等宽且同目录存在 00...1 首卷，绝不误伤 backup.1 / backup.2024）
     m_gen = re.match(r"^(.*)\.(\d{3,})$", src.name, re.IGNORECASE)
     if m_gen:
-        base = re.escape(m_gen.group(1))
-        pattern = re.compile(rf"^{base}\.\d+$", re.IGNORECASE)
+        base_raw, digits = m_gen.group(1), m_gen.group(2)
+        width = len(digits)
+        if not _has_primary_numeric_volume(base_raw, width, parent=src.parent):
+            return [src]
+        base = re.escape(base_raw)
+        pattern = re.compile(rf"^{base}\.\d{{{width}}}$", re.IGNORECASE)
         try:
             parts = sorted([p for p in src.parent.iterdir() if p.is_file() and pattern.match(p.name)])
             return parts if parts else [src]
@@ -630,25 +706,32 @@ def detect_archive_type(file_path: Path | str) -> Optional[str]:
     return ext
 
 
-def check_volume_completeness(primary_archive: Path | str) -> tuple[bool, list[str]]:
+def check_volume_completeness(
+    file_path: Union[str, Path],
+    siblings: Optional[Sequence[Union[os.DirEntry, Path]]] = None,
+) -> tuple[bool, list[str]]:
     """
-    分卷连续性预检：扫描同目录下同前缀分卷是否连续。
+    分卷连续性预检：扫描同目录下同前缀分卷是否连续（支持外部传入 siblings 避免重复目录扫描）。
     覆盖 4 种常见分卷族：
     1. .partN.rar / .part01.rar
-    2. .7z.001 / .zip.001 / .rar.001 / 通用 .001
+    2. .7z.001 / .zip.001 / .rar.001 / .tar.001 及确有等宽 .001 首卷的通用纯数字分卷
     3. 经典 .rar + .r00, .r01, ...
     4. 经典 .zip + .z01, .z02, ...
     返回 (is_complete, missing_labels)。
     """
-    path = Path(primary_archive)
+    path = Path(file_path)
     if not path.is_file():
         return True, []
 
-    parent = path.parent
-    try:
-        siblings = [entry for entry in parent.iterdir() if entry.is_file()]
-    except OSError:
-        return True, []
+    if siblings is not None:
+        sibling_files = [entry for entry in siblings if _safe_entry_is_file(entry)]
+    else:
+        parent = path.parent
+        try:
+            with os.scandir(parent) as it:
+                sibling_files = [entry for entry in it if _safe_entry_is_file(entry)]
+        except OSError:
+            return True, []
 
     name = path.name
 
@@ -659,7 +742,7 @@ def check_volume_completeness(primary_archive: Path | str) -> tuple[bool, list[s
         pattern = re.compile(rf"^{base}\.part(\d+)\.rar$", re.IGNORECASE)
         nums: set[int] = set()
         digits_list: list[str] = []
-        for entry in siblings:
+        for entry in sibling_files:
             m = pattern.match(entry.name)
             if m:
                 raw_digits = m.group(1)
@@ -676,14 +759,15 @@ def check_volume_completeness(primary_archive: Path | str) -> tuple[bool, list[s
         ]
         return (len(missing) == 0, missing)
 
-    # 2. .7z.001 / .zip.001 / .rar.001 / 通用 .001
-    m_split = re.match(r"^(.*)\.(\d{3,})$", name, re.IGNORECASE)
-    if m_split:
-        base = re.escape(m_split.group(1))
-        pattern = re.compile(rf"^{base}\.(\d{{3,}})$", re.IGNORECASE)
+    # 2a. 显式复合分卷 .7z.001 / .zip.001 / .rar.001 / .tar.001
+    m_comp = re.match(r"^(.*)\.(7z|zip|rar|tar)\.(\d+)$", name, re.IGNORECASE)
+    if m_comp:
+        base = re.escape(m_comp.group(1))
+        ext = re.escape(m_comp.group(2))
+        pattern = re.compile(rf"^{base}\.{ext}\.(\d+)$", re.IGNORECASE)
         nums = set()
         digits_list = []
-        for entry in siblings:
+        for entry in sibling_files:
             m = pattern.match(entry.name)
             if m:
                 raw_digits = m.group(1)
@@ -691,8 +775,29 @@ def check_volume_completeness(primary_archive: Path | str) -> tuple[bool, list[s
                 digits_list.append(raw_digits)
         if not nums:
             return True, []
-        padded_widths = [len(d) for d in digits_list if len(d) >= 3 and d.startswith("0")]
-        width = max(padded_widths) if padded_widths else len(m_split.group(2))
+        padded_widths = [len(d) for d in digits_list if len(d) >= 2 and d.startswith("0")]
+        width = max(padded_widths) if padded_widths else len(m_comp.group(3))
+        missing = [
+            f"{k:0{width}d}"
+            for k in range(1, max(nums) + 1)
+            if k not in nums
+        ]
+        return (len(missing) == 0, missing)
+
+    # 2b. 通用纯数字后缀 .001 / .002（无等宽 .00...1 首卷时视为独立伪装包，不误报缺失 001..N-1）
+    m_split = re.match(r"^(.*)\.(\d{3,})$", name, re.IGNORECASE)
+    if m_split:
+        base_raw, raw_cur_digits = m_split.group(1), m_split.group(2)
+        width = len(raw_cur_digits)
+        base = re.escape(base_raw)
+        pattern = re.compile(rf"^{base}\.(\d{{{width}}})$", re.IGNORECASE)
+        nums = set()
+        for entry in sibling_files:
+            m = pattern.match(entry.name)
+            if m:
+                nums.add(int(m.group(1)))
+        if not nums or 1 not in nums:
+            return True, []
         missing = [
             f"{k:0{width}d}"
             for k in range(1, max(nums) + 1)
@@ -706,7 +811,7 @@ def check_volume_completeness(primary_archive: Path | str) -> tuple[bool, list[s
         base = re.escape(m_classic_rar.group(1))
         pattern = re.compile(rf"^{base}\.r(\d{{2}})$", re.IGNORECASE)
         r_nums: set[int] = set()
-        for entry in siblings:
+        for entry in sibling_files:
             m = pattern.match(entry.name)
             if m:
                 r_nums.add(int(m.group(1)))
@@ -725,7 +830,7 @@ def check_volume_completeness(primary_archive: Path | str) -> tuple[bool, list[s
         base = re.escape(m_classic_zip.group(1))
         pattern = re.compile(rf"^{base}\.z(\d{{2}})$", re.IGNORECASE)
         z_nums: set[int] = set()
-        for entry in siblings:
+        for entry in sibling_files:
             m = pattern.match(entry.name)
             if m:
                 z_nums.add(int(m.group(1)))
@@ -880,6 +985,8 @@ def get_sandbox_dir_for_target(target_dir: Path | str, task_id: str) -> Path:
         probe = sandbox / f".sb_write_probe_{os.getpid()}_{threading.get_ident()}"
         probe.write_bytes(b"")
         probe.unlink(missing_ok=True)
+        with SandboxManager._lock:
+            SandboxManager._used_containers.add(container.resolve())
         return sandbox
     except OSError as e:
         if container is not None:
@@ -1107,12 +1214,19 @@ def recover_interrupted_renames(
 
 
 class SandboxManager:
-    """管理解压任务的沙箱目录及文件准备。"""
+    """管理解压任务的沙箱目录及文件准备（类级共享活跃沙箱与跨盘容器视图）。"""
+
+    _lock = threading.RLock()
+    _active_sandboxes: dict[str, Path] = {}
+    _used_containers: set[Path] = set()
 
     def __init__(self):
         SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        self._active_sandboxes: dict[str, Path] = {}
+
+    def has_active_sandboxes(self) -> bool:
+        """检查当前是否存在正在运行中的活跃任务沙箱（跨实例共享视图）。"""
+        with self._lock:
+            return bool(self._active_sandboxes)
 
     # ---------- 沙箱创建 ----------
 
@@ -1139,6 +1253,8 @@ class SandboxManager:
         with self._lock:
             if target_dir is not None:
                 sandbox = get_sandbox_dir_for_target(target_dir, safe_name)
+                if sandbox.parent.name == SANDBOX_CONTAINER_NAME:
+                    self._used_containers.add(sandbox.parent.resolve())
                 track_key = raw_id
                 if track_key in self._active_sandboxes and self._active_sandboxes[track_key] != sandbox:
                     key_counter = 1
@@ -1187,7 +1303,7 @@ class SandboxManager:
             raise SandboxError(f"受保护的终点程序文件 ({ext})，禁止作为压缩包解压: {src.name}")
 
         is_known = ext in KNOWN_ARCHIVE_EXTS
-        if PART_PATTERN.match(src.name) or is_primary_part(src.name) or is_secondary_volume(src.name):
+        if PART_PATTERN.match(src.name) or is_primary_part(src.name) or is_secondary_volume(src):
             is_known = True
 
         if is_known:
@@ -1252,15 +1368,18 @@ class SandboxManager:
     # ---------- 搬运交付（阶段 4.7）----------
 
     @staticmethod
-    def deliver_to_target(src_path: str | Path, sandbox_dir: Path | str) -> str:
+    def deliver_to_target(
+        src_path: str | Path,
+        sandbox_dir: Path | str,
+        target_dir: Optional[Path | str] = None,
+    ) -> str:
         """
         将沙箱 output 目录中的所有内容搬运到用户配置的目标路径。
         同分区优先使用 os.replace() 实现零拷贝原子重命名；跨分区或特殊情况回退 shutil.move。
         防覆盖：同名文件/文件夹自动追加 _1, _2 序号。
+        支持传入任务启动时快照的 target_dir（默认 None 时回退实时读取 ConfigManager）。
         返回最终路径绝对字符串。
         """
-        from data.config_manager import ConfigManager
-
         src = Path(src_path).resolve()
         sandbox_path = Path(sandbox_dir)
         output_dir = sandbox_path / "output"
@@ -1270,11 +1389,19 @@ class SandboxManager:
         # 确保送入 deliver_to_target 的只有干净的业务内容（最后防线）
         SandboxManager.unwrap_temp_dirs(output_dir)
 
-        cfg = ConfigManager()
-        output_mode = cfg.get("output_mode", "source_directory")
-        custom_path = cfg.get("custom_output_path", "")
+        if target_dir is not None:
+            target_root = Path(target_dir)
+        else:
+            from data.config_manager import ConfigManager
 
-        target_root = Path(custom_path) if (output_mode == "custom" and custom_path) else src.parent
+            cfg = ConfigManager()
+            output_mode = cfg.get("output_mode", "source_directory")
+            custom_path = str(cfg.get("custom_output_path", "") or "").strip()
+            target_root = (
+                Path(custom_path)
+                if (output_mode in ("custom", "custom_directory") and custom_path)
+                else src.parent
+            )
         target_base = target_root / src.stem
 
         final_target = ensure_unique_path(target_base)
@@ -1282,7 +1409,7 @@ class SandboxManager:
 
         count = 0
         for item in list(output_dir.iterdir()):
-            if item.name in SandboxManager._SYSTEM_FILES:
+            if item.name in SandboxManager._SYSTEM_FILES or item.name in SYSTEM_METADATA_DIRS:
                 continue
             dest = ensure_unique_path(final_target / item.name)
             try:
@@ -1306,7 +1433,7 @@ class SandboxManager:
         """
         【容器提权阶段】
         1. 清理或解套所有残留的 _tmp_ 目录，消除中间包装壳。
-        2. 清理系统隐藏文件 (.DS_Store 等)。
+        2. 清理系统元数据目录（如 macOS 的 __MACOSX）与系统隐藏文件 (.DS_Store 等)。
         3. 回收空壳目录。
         """
         if not output_dir.exists() or not output_dir.is_dir():
@@ -1315,9 +1442,14 @@ class SandboxManager:
         # 第一步：解套并清理所有残留的 _tmp_ 目录
         SandboxManager.unwrap_temp_dirs(output_dir)
 
-        # 第二步：清理系统文件
+        # 第二步：清理系统元数据目录（如 __MACOSX）与系统隐藏文件
         for entry in list(output_dir.iterdir()):
-            if entry.name in SandboxManager._SYSTEM_FILES and entry.is_file():
+            if entry.is_dir() and entry.name in SYSTEM_METADATA_DIRS:
+                if robust_rmtree(entry):
+                    logger.info(f"提权：已清理系统元数据目录 '{entry.name}'")
+                else:
+                    logger.warning(f"提权：清理系统元数据目录失败 '{entry.name}'")
+            elif entry.name in SandboxManager._SYSTEM_FILES and entry.is_file():
                 try:
                     entry.unlink()
                     logger.debug(f"提权：已删除系统文件 '{entry.name}'")
@@ -1327,7 +1459,8 @@ class SandboxManager:
         # 第三步：回收空壳目录
         for entry in list(output_dir.iterdir()):
             if (entry.is_dir()
-                    and entry.name not in SandboxManager._SYSTEM_FILES):
+                    and entry.name not in SandboxManager._SYSTEM_FILES
+                    and entry.name not in SYSTEM_METADATA_DIRS):
                 try:
                     if not any(entry.iterdir()):
                         entry.rmdir()
@@ -1347,7 +1480,8 @@ class SandboxManager:
             else:
                 logger.warning(f"沙箱回收失败（存在残留）: {sandbox_path}")
 
-        _cleanup_empty_sandbox_container(sandbox_path.parent)
+        parent_container = sandbox_path.parent
+        _cleanup_empty_sandbox_container(parent_container)
 
         with self._lock:
             to_remove = [
@@ -1356,42 +1490,65 @@ class SandboxManager:
             ]
             for k in to_remove:
                 self._active_sandboxes.pop(k, None)
+            if (
+                parent_container.name == SANDBOX_CONTAINER_NAME
+                and not parent_container.exists()
+            ):
+                self._used_containers.discard(parent_container.resolve())
 
     # ---------- 一键清空所有沙箱 ----------
 
     def clean_all(self) -> int:
+        """
+        清理所有非活跃残留沙箱（涵盖默认 SANDBOX_ROOT 及已使用的跨盘 .shellbreaker_sandbox 容器），
+        严禁删除 _active_sandboxes 中正在运行的活跃任务沙箱，并在清理后回收空跨盘容器。
+        """
         with self._lock:
-            tracked = list(self._active_sandboxes.items())
-            self._active_sandboxes.clear()
+            active_resolved = {
+                Path(p).resolve() for p in self._active_sandboxes.values()
+            }
+            containers = list(self._used_containers)
 
         removed = 0
         cleaned_paths: set[Path] = set()
 
-        for _, sandbox_path in tracked:
-            resolved = Path(sandbox_path).resolve()
-            if resolved in cleaned_paths:
-                continue
-            cleaned_paths.add(resolved)
+        # 1. 清理跨盘 .shellbreaker_sandbox 容器中的非活跃残留子项并回收空容器
+        for container in containers:
             try:
-                if resolved.exists():
-                    if robust_rmtree(resolved):
-                        removed += 1
-                        logger.info(f"沙箱已清理: {resolved}")
-                    else:
-                        logger.warning(f"清理沙箱失败 ({resolved})")
+                if container.exists() and container.is_dir():
+                    for child in list(container.iterdir()):
+                        resolved_child = child.resolve()
+                        if resolved_child in active_resolved or resolved_child in cleaned_paths:
+                            continue
+                        if child.is_dir():
+                            if robust_rmtree(child):
+                                removed += 1
+                                cleaned_paths.add(resolved_child)
+                                logger.info(f"跨盘沙箱已清理: {child}")
+                            else:
+                                logger.warning(f"清理跨盘沙箱失败 ({child})")
+                    _cleanup_empty_sandbox_container(container)
             except OSError as e:
-                logger.warning(f"清理沙箱失败 ({resolved}): {e}")
-            _cleanup_empty_sandbox_container(resolved.parent)
+                logger.warning(f"清理跨盘沙箱容器失败 ({container}): {e}")
+            if not container.exists():
+                with self._lock:
+                    if not any(
+                        Path(p).resolve().parent == container
+                        for p in self._active_sandboxes.values()
+                    ):
+                        self._used_containers.discard(container)
 
+        # 2. 清理默认 SANDBOX_ROOT 下的非活跃残留子项
         if SANDBOX_ROOT.exists():
-            for child in SANDBOX_ROOT.iterdir():
+            for child in list(SANDBOX_ROOT.iterdir()):
                 resolved_child = child.resolve()
-                if resolved_child in cleaned_paths:
+                if resolved_child in active_resolved or resolved_child in cleaned_paths:
                     continue
                 try:
                     if child.is_dir():
                         if robust_rmtree(child):
                             removed += 1
+                            cleaned_paths.add(resolved_child)
                             logger.info(f"沙箱已清理: {child}")
                         else:
                             logger.warning(f"清理沙箱失败 ({child})")
@@ -1406,16 +1563,22 @@ class SandboxManager:
         return is_primary_part(filename)
 
     @staticmethod
-    def is_secondary_volume(filename: str) -> bool:
-        return is_secondary_volume(filename)
+    def is_secondary_volume(
+        filename: Union[str, Path],
+        siblings: Optional[Sequence[Union[os.DirEntry, Path]]] = None,
+    ) -> bool:
+        return is_secondary_volume(filename, siblings=siblings)
 
     @staticmethod
     def get_part_group(src_path: str | Path) -> list[Path]:
         return get_part_group(src_path)
 
     @staticmethod
-    def check_volume_completeness(primary_archive: Path | str) -> tuple[bool, list[str]]:
-        return check_volume_completeness(primary_archive)
+    def check_volume_completeness(
+        file_path: Union[str, Path],
+        siblings: Optional[Sequence[Union[os.DirEntry, Path]]] = None,
+    ) -> tuple[bool, list[str]]:
+        return check_volume_completeness(file_path, siblings=siblings)
 
     @staticmethod
     def send_to_recycle_bin(file_path: Path | str) -> bool:

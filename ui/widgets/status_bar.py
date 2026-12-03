@@ -1,21 +1,37 @@
-"""任务页底部 36px 统计条。"""
+"""任务页底部 36px 统计条（零内联样式，统一读取主题 Tokens）。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPaintEvent
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QWidget
 
-from ui.theme.theme_manager import get_current_theme
+from ui.theme.theme_manager import get_current_theme, get_theme_notifier
 from ui.theme.tokens import STATUS_BAR_HEIGHT
 from ui.widgets.toggle_switch import ToggleSwitch
 
 
 class _Dot(QLabel):
+    """6x6 抗锯齿状态圆点，自绘着色避免局部 setStyleSheet 污染。"""
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self._color = QColor(get_current_theme().neutral)
         self.setFixedSize(6, 6)
 
-    def set_color(self, color: str) -> None:
-        self.setStyleSheet(f"background: {color}; border-radius: 3px;")
+    def set_color(self, color: str | QColor) -> None:
+        self._color = QColor(color)
+        self.update()
+
+    def color(self) -> QColor:
+        return QColor(self._color)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._color)
+        p.drawEllipse(QRectF(0.0, 0.0, float(self.width()), float(self.height())))
+        p.end()
 
 
 class StatusBar(QFrame):
@@ -61,7 +77,17 @@ class StatusBar(QFrame):
         lay.addSpacing(8)
         lay.addWidget(self.lbl_delete_source, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        get_theme_notifier().theme_changed.connect(self._on_theme_changed)
         self._apply_colors()
+
+    def _on_theme_changed(self, _mode: str) -> None:
+        try:
+            self._apply_colors()
+        except RuntimeError:
+            try:
+                get_theme_notifier().theme_changed.disconnect(self._on_theme_changed)
+            except (RuntimeError, TypeError):
+                pass
 
     # ---- 主题色 ----
     def _apply_colors(self) -> None:

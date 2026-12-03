@@ -3,15 +3,17 @@
 """
 import os
 import logging
+import time
 import uuid
 import threading
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, Future
+from concurrent.futures import ThreadPoolExecutor, Future, wait as futures_wait
 from typing import Optional
 
 from PySide6.QtCore import QObject, Signal
 
 from core.sandbox import (
+    SANDBOX_CONTAINER_NAME,
     SandboxManager,
     check_volume_completeness,
     is_primary_part,
@@ -42,6 +44,28 @@ SCAN_TARGET_EXTS = frozenset({
     # 伪装后缀
     ".mp4", ".jpg", ".png", ".pdf",
 })
+
+
+def _call_is_secondary_volume(path: Path, siblings: Optional[list[Path]] = None) -> bool:
+    """兼容调用 is_secondary_volume(path_or_name, siblings=...)。"""
+    try:
+        if siblings is not None:
+            return bool(is_secondary_volume(path, siblings=siblings))
+        return bool(is_secondary_volume(path))
+    except TypeError:
+        return bool(is_secondary_volume(path.name))
+
+
+def _call_check_volume_completeness(
+    path: Path, siblings: Optional[list[Path]] = None
+) -> tuple[bool, list[str]]:
+    """兼容调用 check_volume_completeness(file_path, siblings=...)。"""
+    if siblings is not None:
+        try:
+            return check_volume_completeness(path, siblings=siblings)
+        except TypeError:
+            pass
+    return check_volume_completeness(path)
 
 
 class TaskQueue(QObject):
@@ -78,6 +102,7 @@ class TaskQueue(QObject):
         self._nested_confirm_events: dict[str, threading.Event] = {}
         self._nested_confirm_choices: dict[str, str] = {}
         self._aborted_tasks: set[str] = set()
+        self._active_task_engines: dict[str, BaseEngine] = {}
         self._task_filenames: dict[str, str] = {}
         self._task_src_paths: dict[str, str] = {}
         self._lock = threading.RLock()
@@ -96,7 +121,7 @@ class TaskQueue(QObject):
         self._ensure_engine()
         logger.info(f"任务调度器已启动，最大并发: {max_w}，引擎: {self._engine_name}")
 
-    def shutdown(self, wait: bool = True):
+    def shutdown(self, wait: bool = True, timeout: float = 1.5):
         with self._lock:
             self._running = False
             for tid, evt in list(self._password_events.items()):
@@ -108,8 +133,24 @@ class TaskQueue(QObject):
             executor = self._executor
             self._executor = None
             self._max_workers = 0
+            active_futures = [f for f in self._futures.keys() if not f.done()]
+
         if executor:
-            executor.shutdown(wait=wait, cancel_futures=not wait)
+            if wait:
+                not_done: set[Future] = set()
+                if active_futures:
+                    _, not_done = futures_wait(
+                        active_futures, timeout=max(0.0, float(timeout))
+                    )
+                if not_done:
+                    logger.warning(
+                        f"任务调度器关闭等待超时 ({timeout}s)，仍有 {len(not_done)} 个任务未退出，转为非阻塞关闭"
+                    )
+                    executor.shutdown(wait=False, cancel_futures=True)
+                else:
+                    executor.shutdown(wait=True, cancel_futures=False)
+            else:
+                executor.shutdown(wait=False, cancel_futures=True)
         logger.info("任务调度器已关闭")
 
     def reload_config(self):
@@ -164,7 +205,7 @@ class TaskQueue(QObject):
         file_path = Path(src_path)
         file_name = os.path.basename(src_path)
         from core.sandbox import PART_PATTERN
-        if is_secondary_volume(file_name):
+        if _call_is_secondary_volume(file_path):
             logger.info(f"跳过非主分卷: {src_path}")
             return None
         if not is_primary_part(file_name):
@@ -183,7 +224,7 @@ class TaskQueue(QObject):
         self.task_registered.emit(task_id, src_str)
 
         # 分卷连续性入队预检：检测到断号直接终态失败，不提交线程池
-        is_complete, missing = check_volume_completeness(file_path)
+        is_complete, missing = _call_check_volume_completeness(file_path)
         if not is_complete:
             missing_str = ", ".join(missing)
             logger.warning(f"分卷不完整，拒绝入队 [id={task_id}]: {src_str} (缺少: {missing_str})")
@@ -203,7 +244,13 @@ class TaskQueue(QObject):
         future.add_done_callback(self._on_task_done)
         return task_id
 
-    def submit_existing(self, task_id: str, src_path: str):
+    def submit_existing(
+        self,
+        task_id: str,
+        src_path: str,
+        *,
+        siblings: Optional[list[Path]] = None,
+    ):
         """使用已生成的 task_id 提交任务（递归扫描专用）。
         UI 层负责在调用前创建表格行并设置"排队中"状态。"""
         if not self._running:
@@ -222,7 +269,7 @@ class TaskQueue(QObject):
             self.task_registered.emit(task_id, src_str)
 
         # 分卷连续性入队预检：检测到断号直接终态失败，不提交线程池
-        is_complete, missing = check_volume_completeness(file_path)
+        is_complete, missing = _call_check_volume_completeness(file_path, siblings=siblings)
         if not is_complete:
             missing_str = ", ".join(missing)
             logger.warning(f"分卷不完整，拒绝入队 [id={task_id}]: {src_str} (缺少: {missing_str})")
@@ -263,69 +310,84 @@ class TaskQueue(QObject):
 
         count = 0
         try:
-            entries = sorted(directory.iterdir())
-        except PermissionError:
+            with os.scandir(directory) as it:
+                dir_entries = sorted(list(it), key=lambda e: e.name)
+        except (PermissionError, OSError):
             logger.warning(f"无访问权限，跳过目录: {directory}")
             return 0
 
-        for entry in entries:
-            if entry.is_file():
-                ext = entry.suffix.lower()
-                if ext in SCAN_TARGET_EXTS or is_secondary_volume(entry.name):
-                    src_str = str(entry.resolve())
-                    # 分卷检查：若为非首卷分卷，直接跳过并展示状态
-                    if is_secondary_volume(entry.name):
-                        task_id = str(uuid.uuid4())[:8]
-                        with self._lock:
-                            self._task_filenames[task_id] = entry.name
-                            self._task_src_paths[task_id] = src_str
-                        self.task_registered.emit(task_id, src_str)
-                        self.task_status_changed.emit(task_id, entry.name, "已跳过(非首卷分卷)", self._engine_name, "由首卷统一解压")
-                        logger.info(f"[递归扫描] 非首卷分卷，跳过: {entry.name}")
-                        count += 1
-                        continue
-                    # 大小预检查
-                    if self._is_file_too_small(src_str):
-                        task_id = str(uuid.uuid4())[:8]
-                        with self._lock:
-                            self._task_filenames[task_id] = entry.name
-                            self._task_src_paths[task_id] = src_str
-                        self.task_registered.emit(task_id, src_str)
-                        self.task_status_changed.emit(task_id, entry.name, "已跳过(文件过小)", self._engine_name, "")
-                        logger.info(f"[递归扫描] 文件过小，跳过: {entry.name} ({os.path.getsize(src_str)} bytes)")
-                        count += 1
-                        continue
-                    # 分卷连续性预检查：存在缺卷直接发射终态失败，不入线程池
-                    is_complete, missing = check_volume_completeness(entry)
-                    if not is_complete:
-                        task_id = str(uuid.uuid4())[:8]
-                        with self._lock:
-                            self._task_filenames[task_id] = entry.name
-                            self._task_src_paths[task_id] = src_str
-                        self.task_registered.emit(task_id, src_str)
-                        missing_str = ", ".join(missing)
-                        self.task_status_changed.emit(
-                            task_id,
-                            entry.name,
-                            f"失败(缺失分卷: {missing_str})",
-                            self._engine_name or "",
-                            f"检测到分卷不完整，缺少: {missing_str}",
-                        )
-                        logger.warning(f"[递归扫描] 分卷不完整，跳过入队: {entry.name} (缺少: {missing_str})")
-                        count += 1
-                        continue
+        file_entries: list[Path] = []
+        subdir_entries: list[Path] = []
+        for de in dir_entries:
+            if de.name == SANDBOX_CONTAINER_NAME:
+                continue
+            try:
+                if de.is_file():
+                    file_entries.append(Path(de.path))
+                elif de.is_dir(follow_symlinks=False):
+                    subdir_entries.append(Path(de.path))
+            except OSError:
+                continue
+
+        for entry in file_entries:
+            ext = entry.suffix.lower()
+            is_sec = _call_is_secondary_volume(entry, siblings=file_entries)
+            if ext in SCAN_TARGET_EXTS or is_sec:
+                src_str = str(entry.resolve())
+                # 分卷检查：若为非首卷分卷，直接跳过并展示状态
+                if is_sec:
                     task_id = str(uuid.uuid4())[:8]
                     with self._lock:
                         self._task_filenames[task_id] = entry.name
                         self._task_src_paths[task_id] = src_str
                     self.task_registered.emit(task_id, src_str)
-                    # 通知 UI 插入新行（"排队中"状态由 UI 层设置）
-                    self.task_status_changed.emit(task_id, entry.name, "排队中", self._engine_name, "")
-                    self.submit_existing(task_id, src_str)
+                    self.task_status_changed.emit(task_id, entry.name, "已跳过(非首卷分卷)", self._engine_name, "由首卷统一解压")
+                    logger.info(f"[递归扫描] 非首卷分卷，跳过: {entry.name}")
                     count += 1
-                    logger.info(f"[递归扫描] 发现目标文件 (深度={depth}): {entry.name}")
-            elif entry.is_dir():
-                count += self._scan_dir_recursive(entry, depth + 1, max_depth)
+                    continue
+                # 大小预检查
+                if self._is_file_too_small(src_str):
+                    task_id = str(uuid.uuid4())[:8]
+                    with self._lock:
+                        self._task_filenames[task_id] = entry.name
+                        self._task_src_paths[task_id] = src_str
+                    self.task_registered.emit(task_id, src_str)
+                    self.task_status_changed.emit(task_id, entry.name, "已跳过(文件过小)", self._engine_name, "")
+                    logger.info(f"[递归扫描] 文件过小，跳过: {entry.name} ({os.path.getsize(src_str)} bytes)")
+                    count += 1
+                    continue
+                # 分卷连续性预检查（复用当前目录快照 siblings，O(N)）
+                is_complete, missing = _call_check_volume_completeness(entry, siblings=file_entries)
+                if not is_complete:
+                    task_id = str(uuid.uuid4())[:8]
+                    with self._lock:
+                        self._task_filenames[task_id] = entry.name
+                        self._task_src_paths[task_id] = src_str
+                    self.task_registered.emit(task_id, src_str)
+                    missing_str = ", ".join(missing)
+                    self.task_status_changed.emit(
+                        task_id,
+                        entry.name,
+                        f"失败(缺失分卷: {missing_str})",
+                        self._engine_name or "",
+                        f"检测到分卷不完整，缺少: {missing_str}",
+                    )
+                    logger.warning(f"[递归扫描] 分卷不完整，跳过入队: {entry.name} (缺少: {missing_str})")
+                    count += 1
+                    continue
+                task_id = str(uuid.uuid4())[:8]
+                with self._lock:
+                    self._task_filenames[task_id] = entry.name
+                    self._task_src_paths[task_id] = src_str
+                self.task_registered.emit(task_id, src_str)
+                # 通知 UI 插入新行（"排队中"状态由 UI 层设置）
+                self.task_status_changed.emit(task_id, entry.name, "排队中", self._engine_name, "")
+                self.submit_existing(task_id, src_str, siblings=file_entries)
+                count += 1
+                logger.info(f"[递归扫描] 发现目标文件 (深度={depth}): {entry.name}")
+
+        for subdir in subdir_entries:
+            count += self._scan_dir_recursive(subdir, depth + 1, max_depth)
 
         return count
 
@@ -345,6 +407,26 @@ class TaskQueue(QObject):
 
     # ---------- 密码自学习与用户交互 ----------
 
+    def _prepare_password_wait(self, task_id: str) -> threading.Event:
+        """在发射 password_needed / password_wrong 信号前预登记 Event 并清理旧缓存，消除竞态。"""
+        evt = threading.Event()
+        with self._lock:
+            self._supplied_passwords.pop(task_id, None)
+            self._password_events[task_id] = evt
+        return evt
+
+    def _emit_password_needed(self, task_id: str, archive_name: str) -> None:
+        if self.is_aborted(task_id):
+            return
+        self._prepare_password_wait(task_id)
+        self.password_needed.emit(task_id, archive_name)
+
+    def _emit_password_wrong(self, task_id: str) -> None:
+        if self.is_aborted(task_id):
+            return
+        self._prepare_password_wait(task_id)
+        self.password_wrong.emit(task_id)
+
     def supply_password(self, task_id: str, password: Optional[str]):
         with self._lock:
             self._supplied_passwords[task_id] = password
@@ -352,15 +434,44 @@ class TaskQueue(QObject):
         if evt:
             evt.set()
 
-    def _wait_for_user_password(self, task_id: str) -> Optional[str]:
-        evt = threading.Event()
+    def _wait_for_user_password(self, task_id: str, timeout: float = 600.0) -> Optional[str]:
+        if self.is_aborted(task_id):
+            with self._lock:
+                self._password_events.pop(task_id, None)
+                self._supplied_passwords.pop(task_id, None)
+            return None
+
         with self._lock:
-            self._password_events[task_id] = evt
-            self._supplied_passwords.pop(task_id, None)
-        evt.wait(timeout=120)
+            if task_id in self._aborted_tasks:
+                self._password_events.pop(task_id, None)
+                self._supplied_passwords.pop(task_id, None)
+                return None
+            if task_id in self._supplied_passwords:
+                self._password_events.pop(task_id, None)
+                return self._supplied_passwords.pop(task_id, None)
+            evt = self._password_events.get(task_id)
+            if evt is None:
+                evt = threading.Event()
+                self._password_events[task_id] = evt
+
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        try:
+            while not evt.wait(timeout=0.5):
+                if self.is_aborted(task_id):
+                    return None
+                if time.monotonic() >= deadline:
+                    logger.warning(f"[{task_id}] 等待用户输入密码超时 ({timeout}s)")
+                    return None
+        finally:
+            with self._lock:
+                if self._password_events.get(task_id) is evt:
+                    self._password_events.pop(task_id, None)
+
         with self._lock:
-            self._password_events.pop(task_id, None)
-            return self._supplied_passwords.pop(task_id, None)
+            pwd = self._supplied_passwords.pop(task_id, None)
+        if self.is_aborted(task_id):
+            return None
+        return pwd
 
     # ---------- 嵌套解压次数阈值确认（跨线程挂起/唤醒）----------
 
@@ -410,6 +521,17 @@ class TaskQueue(QObject):
 
     # ---------- 中止与状态查询 ----------
 
+    def has_unfinished_work(self) -> bool:
+        """检查是否存在任何未完成的排队/运行任务，或挂起的密码/嵌套确认交互。"""
+        with self._lock:
+            if any(not f.done() for f in self._futures.keys()):
+                return True
+            if self._password_events:
+                return True
+            if self._nested_confirm_events:
+                return True
+            return False
+
     def is_aborted(self, task_id: str) -> bool:
         """检查指定任务是否已被用户中止。"""
         with self._lock:
@@ -428,7 +550,7 @@ class TaskQueue(QObject):
         logger.info(f"收到中止任务请求 [id={task_id}]")
         cancelled_fname: Optional[str] = None
         engine_name = ""
-        engine: Optional[BaseEngine] = None
+        engines_to_abort: list[BaseEngine] = []
 
         with self._lock:
             self._aborted_tasks.add(task_id)
@@ -447,14 +569,18 @@ class TaskQueue(QObject):
                 # 任务正在运行：唤醒可能挂起的密码等待与嵌套确认等待
                 self.supply_password(task_id, None)
                 self.supply_nested_confirm(task_id, "cancel")
-                engine = self._engine
+                seen_ids: set[int] = set()
+                for eng in (self._active_task_engines.get(task_id), self._engine):
+                    if eng is not None and id(eng) not in seen_ids:
+                        seen_ids.add(id(eng))
+                        engines_to_abort.append(eng)
 
         if cancelled_fname is not None:
             self.task_status_changed.emit(task_id, cancelled_fname, "已中止", engine_name, "排队中已中止")
             return True
 
-        if engine is not None:
-            engine.terminate_process(task_id)
+        for eng in engines_to_abort:
+            eng.terminate_process(task_id)
 
         return True
 
@@ -462,13 +588,14 @@ class TaskQueue(QObject):
         """中止所有进行中/排队中任务，唤醒全部等待线程，强杀所有引擎子进程并清理残留沙箱。"""
         logger.info("收到全部任务中止请求 (abort_all)")
         cancelled_items: list[tuple[str, str]] = []
-        engine: Optional[BaseEngine] = None
+        engines_to_terminate: list[BaseEngine] = []
         engine_name = ""
 
         with self._lock:
             all_tids = set(self._futures.values())
             all_tids.update(self._password_events.keys())
             all_tids.update(self._nested_confirm_events.keys())
+            all_tids.update(self._active_task_engines.keys())
             for tid in all_tids:
                 self._aborted_tasks.add(tid)
 
@@ -486,15 +613,19 @@ class TaskQueue(QObject):
                 self._nested_confirm_choices[tid] = "cancel"
                 evt.set()
 
-            engine = self._engine
+            seen_ids: set[int] = set()
+            for eng in list(self._active_task_engines.values()) + [self._engine]:
+                if eng is not None and id(eng) not in seen_ids:
+                    seen_ids.add(id(eng))
+                    engines_to_terminate.append(eng)
             engine_name = self._engine_name
 
         for tid, fname in cancelled_items:
             self.task_status_changed.emit(tid, fname, "已中止", engine_name, "排队中已中止")
 
-        if engine is not None:
+        for eng in engines_to_terminate:
             try:
-                engine.terminate_all()
+                eng.terminate_all()
             except Exception as e:
                 logger.warning(f"abort_all 终止引擎子进程异常: {e}")
 
@@ -505,19 +636,26 @@ class TaskQueue(QObject):
 
     # ---------- 管线构建与单任务处理 ----------
 
-    def _create_pipeline(self) -> ExtractionPipeline:
-        """根据当前调度器状态构建 ExtractionPipeline 实例。"""
-        self._ensure_engine()
+    def _create_pipeline(
+        self,
+        engine: Optional[BaseEngine] = None,
+        engine_name: Optional[str] = None,
+    ) -> ExtractionPipeline:
+        """根据当前调度器状态或指定引擎快照构建 ExtractionPipeline 实例。"""
+        if engine is None and engine_name is None:
+            self._ensure_engine()
+            engine = self._engine
+            engine_name = self._engine_name
         return ExtractionPipeline(
-            engine=self._engine,
-            engine_name=self._engine_name,
+            engine=engine,
+            engine_name=engine_name or "",
             sandbox=self._sandbox,
             password_manager=self._pwd_mgr,
             config=self._config,
             on_status_changed=self.task_status_changed.emit,
             on_progress=self.task_progress.emit,
-            on_password_needed=self.password_needed.emit,
-            on_password_wrong=self.password_wrong.emit,
+            on_password_needed=self._emit_password_needed,
+            on_password_wrong=self._emit_password_wrong,
             wait_for_password=self._wait_for_user_password,
             is_aborted=self.is_aborted,
             on_layer_progress=lambda tid, pct, cnt, txt: self.task_layer_progress.emit(tid, pct, cnt, txt),
@@ -525,13 +663,25 @@ class TaskQueue(QObject):
         )
 
     def _process_task(self, task_id: str, src_path: str):
-        """单任务调度入口，委托 ExtractionPipeline 执行。"""
+        """单任务调度入口，委托 ExtractionPipeline 执行，并登记在途任务实际使用的引擎实例。"""
         with self._lock:
             self._task_src_paths.setdefault(task_id, str(src_path))
             self._task_filenames.setdefault(task_id, os.path.basename(src_path))
         self._ensure_engine()
-        pipeline = self._create_pipeline()
-        return pipeline.process(task_id, src_path)
+        with self._lock:
+            engine_snapshot = self._engine
+            engine_name_snapshot = self._engine_name
+            if engine_snapshot is not None:
+                self._active_task_engines[task_id] = engine_snapshot
+        try:
+            pipeline = self._create_pipeline(
+                engine=engine_snapshot,
+                engine_name=engine_name_snapshot,
+            )
+            return pipeline.process(task_id, src_path)
+        finally:
+            with self._lock:
+                self._active_task_engines.pop(task_id, None)
 
     def _on_task_done(self, future: Future):
         with self._lock:

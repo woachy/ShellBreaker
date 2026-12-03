@@ -24,6 +24,7 @@ from core.sandbox import (
     ensure_unique_path,
     KNOWN_ARCHIVE_EXTS,
     PROTECTED_ENDPOINT_EXTS,
+    SYSTEM_METADATA_DIRS,
     POTENTIAL_DISGUISE_EXTS,
     ACCESSORY_EXTS,
     detect_archive_type,
@@ -31,6 +32,7 @@ from core.sandbox import (
     get_part_group,
     is_primary_part,
     is_secondary_volume,
+    robust_rmtree,
     send_to_recycle_bin,
     record_rename_journal,
     remove_rename_journal,
@@ -336,6 +338,17 @@ class ExtractionPipeline:
             )
         return merged, ctx_set
 
+    @staticmethod
+    def _clean_dest_dir(dest: str | Path) -> None:
+        """若暂存提取目录非空，彻底清理并重建干净空目录，防止半截损坏残片混入交付。"""
+        dest_path = Path(dest)
+        try:
+            if dest_path.exists() and any(dest_path.iterdir()):
+                robust_rmtree(dest_path)
+                dest_path.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            logger.debug(f"清理暂存输出目录跳过 ({dest_path}): {e}")
+
     def _record_password_hit(
         self,
         task_id: str,
@@ -352,10 +365,13 @@ class ExtractionPipeline:
                 if task_ctx and pwd in task_ctx:
                     is_contextual = True
 
-        if is_contextual and hasattr(self._pwd_mgr, "record_success"):
-            self._pwd_mgr.record_success(pwd, tag="自动嗅探")
-        else:
-            self._pwd_mgr.record_hit(pwd)
+        try:
+            if is_contextual and hasattr(self._pwd_mgr, "record_success"):
+                self._pwd_mgr.record_success(pwd, tag="自动嗅探")
+            else:
+                self._pwd_mgr.record_hit(pwd)
+        except Exception as e:
+            logger.warning(f"[{task_id}] 记录命中密码频次失败（不影响已成功解压）: {e}")
 
     def _notify_password_needed(self, task_id: str, archive_basename: str):
         if self._on_password_needed:
@@ -416,8 +432,12 @@ class ExtractionPipeline:
             sandbox_dir = self._create_sandbox_for_task(task_id, src_path, target_dir)
 
             # Step 2: 加载密码库 + 上下文密码自动嗅探（队首最高优先级）
-            self._pwd_mgr.reload()
-            base_passwords = [r["password"] for r in self._pwd_mgr.get_all()]
+            try:
+                self._pwd_mgr.reload()
+                base_passwords = [r["password"] for r in self._pwd_mgr.get_all()]
+            except Exception as pwd_err:
+                logger.warning(f"[{task_id}] 加载密码库失败（降级为空密码库继续解压）: {pwd_err}")
+                base_passwords = []
             passwords, _ = self._merge_contextual_passwords(task_id, src_path, base_passwords)
 
             # Step 3: 文件准备（铁律四：伪装包硬链接/复制到沙箱并赋予探测后缀）
@@ -426,7 +446,7 @@ class ExtractionPipeline:
             is_disguised_source = (
                 src_p.suffix.lower() not in KNOWN_ARCHIVE_EXTS
                 and not is_primary_part(src_p.name)
-                and not is_secondary_volume(src_p.name)
+                and not is_secondary_volume(src_p)
             )
             actual_file = self._sandbox.prepare_file(src_path, sandbox_dir)
 
@@ -464,11 +484,16 @@ class ExtractionPipeline:
                     if removed_ads > 0:
                         logger.info(f"[{task_id}] 交付前已清理 {removed_ads} 个推广垃圾文件")
 
-            # Step 4.5: 搬运到用户目标路径（最后一公里）
+            # Step 4.5: 搬运到用户目标路径（最后一公里，使用任务开头快照的目标目录）
             self._check_aborted(task_id)
             self._notify_status(task_id, "", "正在提取", self._engine_name, "")
             self._notify_progress(task_id, "正在搬运到目标路径...")
-            final_path = self._sandbox.deliver_to_target(src_path, sandbox_dir)
+            if self._supports_kwarg(self._sandbox.deliver_to_target, "target_dir"):
+                final_path = self._sandbox.deliver_to_target(
+                    src_path, sandbox_dir, target_dir=target_dir
+                )
+            else:
+                final_path = self._sandbox.deliver_to_target(src_path, sandbox_dir)
             dest_dir = final_path
 
             # Step 4.6: 回收沙箱（仅在搬运成功后）
@@ -563,6 +588,7 @@ class ExtractionPipeline:
             raise PasswordRequiredError(str(src), "密码验证失败于原文件盲解阶段")
 
         # 链 ②：改名 .zip 再试（伪装来源非 .zip 或未知后缀均应尝试；仅沙箱内临时硬链接，不伤原文件）
+        self._clean_dest_dir(dest)
         ext = src.suffix.lower()
         should_try_zip_rename = (
             src.is_file()
@@ -592,6 +618,7 @@ class ExtractionPipeline:
                 raise PasswordRequiredError(str(src), "密码验证失败于改名.zip 阶段")
 
         # 链 ③：repair_extract（仅文件损坏且当前引擎支持目标格式修复时进入）
+        self._clean_dest_dir(dest)
         archive_to_repair = cleanup_files[-1] if (should_try_zip_rename and cleanup_files) else src
         if self._engine_supports_repair(archive_to_repair):
             self._notify_progress(task_id, "降维修复提取 (repair)...")
@@ -609,6 +636,7 @@ class ExtractionPipeline:
             )
 
         # 链 ④：图种/复合伪装偏移剥离提取（仅当检测到合法偏移 0 < offset < file_size - 32 时触发）
+        self._clean_dest_dir(dest)
         if src.is_file():
             try:
                 src_size = src.stat().st_size
@@ -689,6 +717,7 @@ class ExtractionPipeline:
         except (PasswordRequiredError, WrongPasswordError):
             logger.info(f"[{task_id}] {label} 需要密码")
             had_password_issue = True
+            self._clean_dest_dir(dest)
         except ExtractionFailedError:
             # 非密码错误（文件损坏/非压缩包）直接上抛，绝不切换"验证密码"盲跑整本密码库
             raise
@@ -708,6 +737,7 @@ class ExtractionPipeline:
         if use_fast_precheck:
             self._notify_status(task_id, "", "验证密码", self._engine_name, "")
             matched_pwd: Optional[str] = None
+            matched_idx: int = -1
             for i, pwd in enumerate(passwords):
                 self._check_aborted(task_id)
                 self._notify_progress(task_id, f"快速预检密码 ({i+1}/{len(passwords)})...")
@@ -723,11 +753,13 @@ class ExtractionPipeline:
                     continue
                 if passed:
                     matched_pwd = pwd
+                    matched_idx = i
                     break
 
             if matched_pwd is not None:
                 logger.info(f"[{task_id}] {label} 快速预检命中密码，执行一次性真实解压")
                 self._notify_status(task_id, "", "正在提取", self._engine_name, "")
+                self._clean_dest_dir(dest)
                 try:
                     self._engine_extract(
                         archive_str, dest, password=matched_pwd, task_id=task_id, on_progress=progress_cb
@@ -737,7 +769,38 @@ class ExtractionPipeline:
                 except ExtractionAbortedError:
                     raise
                 except (WrongPasswordError, PasswordRequiredError):
+                    logger.warning(
+                        f"[{task_id}] {label} 快速预检命中密码 #{matched_idx + 1} 后整包提取仍报密码错误"
+                        f"（可能为混合加密或多密码包），清空暂存目录并继续尝试剩余候选密码"
+                    )
                     had_password_issue = True
+                    self._clean_dest_dir(dest)
+                    remaining_pwds = passwords[matched_idx + 1:]
+                    if remaining_pwds:
+                        self._notify_status(task_id, "", "验证密码", self._engine_name, "")
+                    for offset, pwd in enumerate(remaining_pwds):
+                        idx = matched_idx + 1 + offset
+                        self._check_aborted(task_id)
+                        self._notify_progress(task_id, f"{label} 尝试密码 ({idx+1}/{len(passwords)})...")
+                        self._clean_dest_dir(dest)
+                        try:
+                            self._engine_extract(
+                                archive_str, dest, password=pwd, task_id=task_id, on_progress=progress_cb
+                            )
+                            logger.info(f"[{task_id}] {label} 密码 #{idx+1} 匹配成功")
+                            self._record_password_hit(task_id, pwd)
+                            self._notify_status(task_id, "", "正在提取", self._engine_name, "")
+                            return
+                        except ExtractionAbortedError:
+                            raise
+                        except (WrongPasswordError, PasswordRequiredError):
+                            had_password_issue = True
+                            self._clean_dest_dir(dest)
+                            continue
+                        except ExtractionFailedError as e:
+                            last_failed_err = e
+                            self._clean_dest_dir(dest)
+                            continue
                 except ExtractionFailedError:
                     raise
             # 全部候选密码均未通过快速预检：跳过完整解压循环，直接进入手动输入密码流程
@@ -748,6 +811,7 @@ class ExtractionPipeline:
             for i, pwd in enumerate(passwords):
                 self._check_aborted(task_id)
                 self._notify_progress(task_id, f"{label} 尝试密码 ({i+1}/{len(passwords)})...")
+                self._clean_dest_dir(dest)
                 try:
                     self._engine_extract(archive_str, dest, password=pwd, task_id=task_id, on_progress=progress_cb)
                     logger.info(f"[{task_id}] {label} 密码 #{i+1} 匹配成功")
@@ -758,12 +822,15 @@ class ExtractionPipeline:
                     raise
                 except WrongPasswordError:
                     had_password_issue = True
+                    self._clean_dest_dir(dest)
                     continue
                 except PasswordRequiredError:
                     had_password_issue = True
+                    self._clean_dest_dir(dest)
                     continue
                 except ExtractionFailedError as e:
                     last_failed_err = e
+                    self._clean_dest_dir(dest)
                     continue
 
         # 仅在确实检测到密码需求/错误时才阻塞等待用户输入；若纯属文件损坏/非压缩包，直接抛出 ExtractionFailedError
@@ -784,10 +851,14 @@ class ExtractionPipeline:
             if user_pwd is None:
                 raise PasswordRequiredError(archive_str, "用户取消密码输入")
 
+            self._clean_dest_dir(dest)
             try:
                 self._engine_extract(archive_str, dest, password=user_pwd, task_id=task_id, on_progress=progress_cb)
                 logger.info(f"[{task_id}] {label} 用户密码匹配成功")
-                self._pwd_mgr.record_hit(user_pwd)
+                try:
+                    self._pwd_mgr.record_hit(user_pwd)
+                except Exception as pwd_err:
+                    logger.warning(f"[{task_id}] 记录用户手动密码频次失败（不影响已成功解压）: {pwd_err}")
                 if user_pwd not in passwords:
                     passwords.append(user_pwd)
                 self._notify_progress(task_id, "密码已自动入库 ✅")
@@ -798,9 +869,11 @@ class ExtractionPipeline:
             except WrongPasswordError:
                 # 密码错误 → 通知 UI 弹错误提示，继续循环
                 logger.info(f"[{task_id}] {label} 用户密码错误，允许重试")
+                self._clean_dest_dir(dest)
                 self._notify_password_wrong(task_id)
                 continue
             except PasswordRequiredError:
+                self._clean_dest_dir(dest)
                 self._notify_password_wrong(task_id)
                 continue
             except ExtractionFailedError as e:
@@ -829,6 +902,7 @@ class ExtractionPipeline:
             raise
         except (PasswordRequiredError, WrongPasswordError):
             had_password_issue = True
+            self._clean_dest_dir(dest)
         except ExtractionFailedError:
             raise
 
@@ -837,6 +911,7 @@ class ExtractionPipeline:
         for i, pwd in enumerate(passwords):
             self._check_aborted(task_id)
             self._notify_progress(task_id, f"repair 尝试密码 ({i+1}/{len(passwords)})...")
+            self._clean_dest_dir(dest)
             try:
                 self._engine_repair_extract(archive_str, dest, password=pwd, task_id=task_id, on_progress=progress_cb)
                 logger.info(f"[{task_id}] repair 密码 #{i+1} 匹配成功")
@@ -847,12 +922,15 @@ class ExtractionPipeline:
                 raise
             except WrongPasswordError:
                 had_password_issue = True
+                self._clean_dest_dir(dest)
                 continue
             except PasswordRequiredError:
                 had_password_issue = True
+                self._clean_dest_dir(dest)
                 continue
             except ExtractionFailedError as e:
                 last_failed_err = e
+                self._clean_dest_dir(dest)
                 continue
 
         if not had_password_issue:
@@ -871,10 +949,14 @@ class ExtractionPipeline:
             if user_pwd is None:
                 raise PasswordRequiredError(archive_str, "用户取消密码输入")
 
+            self._clean_dest_dir(dest)
             try:
                 self._engine_repair_extract(archive_str, dest, password=user_pwd, task_id=task_id, on_progress=progress_cb)
                 logger.info(f"[{task_id}] repair 用户密码匹配成功")
-                self._pwd_mgr.record_hit(user_pwd)
+                try:
+                    self._pwd_mgr.record_hit(user_pwd)
+                except Exception as pwd_err:
+                    logger.warning(f"[{task_id}] 记录 repair 用户手动密码频次失败（不影响已成功解压）: {pwd_err}")
                 if user_pwd not in passwords:
                     passwords.append(user_pwd)
                 self._notify_progress(task_id, "密码已自动入库 ✅")
@@ -884,9 +966,11 @@ class ExtractionPipeline:
                 raise
             except WrongPasswordError:
                 logger.info(f"[{task_id}] repair 用户密码错误，允许重试")
+                self._clean_dest_dir(dest)
                 self._notify_password_wrong(task_id)
                 continue
             except PasswordRequiredError:
+                self._clean_dest_dir(dest)
                 self._notify_password_wrong(task_id)
                 continue
             except ExtractionFailedError as e:
@@ -928,11 +1012,12 @@ class ExtractionPipeline:
         if passwords is None:
             passwords = []
 
-        # 1. 检查是否存在子目录 (Data Body 保护)
+        # 1. 检查是否存在子目录 (Data Body 保护；忽略 __MACOSX 等系统元数据目录)
         subdirs = [
             e for e in base_dir.iterdir()
             if e.is_dir()
             and e.name not in SandboxManager._SYSTEM_FILES
+            and e.name not in SYSTEM_METADATA_DIRS
             and not e.name.startswith("._")
             and not e.name.startswith("_tmp_")
         ]
@@ -1047,6 +1132,7 @@ class ExtractionPipeline:
                         parent_dir / f"_tmp_slice_{temp_archive.stem}{target_ext}"
                     )
                     try:
+                        self._clean_dest_dir(temp_dest)
                         self._slice_embedded_archive(temp_archive, embedded_offset, sliced_archive)
                         logger.info(
                             f"[{task_id}] 嵌套图种剥离媒体前缀 ({embedded_offset}B) 重试: {sliced_archive.name}"
@@ -1118,9 +1204,13 @@ class ExtractionPipeline:
             except OSError as e:
                 logger.warning(f"[{task_id}] 删除临时压缩包失败 ({temp_archive.name}): {e}")
 
-            # b. 将 temp_dest 下的所有文件/目录原子移动到 parent_dir
+            # b. 将 temp_dest 下的所有文件/目录原子移动到 parent_dir（直接清理 __MACOSX 防止多层重名生成 __MACOSX_1）
             if temp_dest.exists():
                 for item in list(temp_dest.iterdir()):
+                    if item.is_dir() and item.name in SYSTEM_METADATA_DIRS:
+                        robust_rmtree(item)
+                        logger.debug(f"[{task_id}] 嵌套伪装解包跳过系统元数据目录: {item.name}")
+                        continue
                     dest = ensure_unique_path(parent_dir / item.name)
                     try:
                         shutil.move(str(item), str(dest))
@@ -1150,12 +1240,12 @@ class ExtractionPipeline:
     def _is_native_folder(path: Path) -> bool:
         """
         判断是否为业务原生文件夹：
-        定义为 is_dir()，且排除系统隐藏项、排除 _tmp_*、_repaired 等临时解压中转目录。
+        定义为 is_dir()，且排除系统隐藏项、系统元数据目录 (__MACOSX)、排除 _tmp_*、_repaired 等临时解压中转目录。
         """
         if not path.is_dir():
             return False
         name = path.name
-        if name in SandboxManager._SYSTEM_FILES:
+        if name in SandboxManager._SYSTEM_FILES or name in SYSTEM_METADATA_DIRS:
             return False
         if name.startswith((".", "._", "_tmp_", "_repaired")):
             return False
@@ -1205,7 +1295,7 @@ class ExtractionPipeline:
                 child for child in base.iterdir()
                 if child.is_file()
                 and child.suffix.lower() in NESTED_ARCHIVE_EXTS
-                and not is_secondary_volume(child.name)
+                and not is_secondary_volume(child)
                 and child not in skipped_archives
             ]
 
@@ -1290,9 +1380,13 @@ class ExtractionPipeline:
                     except OSError as e:
                         logger.warning(f"[{task_id}] 删除中间压缩包/分卷失败 ({part.name}): {e}")
 
-                # 2. 立即将 temp_dest 中的所有文件/子目录使用原子 move 上移到 parent_dir (重名防覆盖)
+                # 2. 立即将 temp_dest 中的所有文件/子目录使用原子 move 上移到 parent_dir (重名防覆盖；直接清理 __MACOSX 防止生成 __MACOSX_1)
                 if temp_dest.exists():
                     for item in list(temp_dest.iterdir()):
+                        if item.is_dir() and item.name in SYSTEM_METADATA_DIRS:
+                            robust_rmtree(item)
+                            logger.debug(f"[{task_id}] 嵌套解包跳过系统元数据目录: {item.name}")
+                            continue
                         dest = ensure_unique_path(parent_dir / item.name)
                         try:
                             shutil.move(str(item), str(dest))
@@ -1503,7 +1597,7 @@ class ExtractionPipeline:
             if (
                 entry.is_file()
                 and entry.suffix.lower() in NESTED_ARCHIVE_EXTS
-                and not is_secondary_volume(entry.name)
+                and not is_secondary_volume(entry)
             ):
                 if exclude and entry in exclude:
                     continue

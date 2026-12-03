@@ -1,4 +1,4 @@
-"""路径选择控件：只读输入框 + 浏览 + 清除。"""
+"""路径选择控件：只读等宽输入框 + 浏览 + 清除。"""
 from __future__ import annotations
 
 import os
@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QPushButton, QWidget
 
 from ui.theme.icons import ICON_FOLDER_OPEN, glyph_icon
-from ui.theme.theme_manager import ensure_theme, get_current_theme
+from ui.theme.theme_manager import ensure_theme, get_current_theme, get_theme_notifier
 
 
 class PathPicker(QWidget):
@@ -55,6 +55,10 @@ class PathPicker(QWidget):
         self.btn_browse.clicked.connect(self._on_browse)
         self.btn_clear.clicked.connect(self._on_clear)
 
+        get_theme_notifier().theme_changed.connect(self._on_theme_changed)
+        self._refresh_icon()
+
+    def _on_theme_changed(self, _mode: str) -> None:
         self._refresh_icon()
 
     # ---- 值 ----

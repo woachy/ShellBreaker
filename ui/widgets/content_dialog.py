@@ -1,20 +1,26 @@
-"""自绘对话框：通用内容框、密码输入框、密码导入预览。"""
+"""自绘对话框：通用内容框（含父窗烟熏遮罩与拖拽移动）、密码输入框、密码导入预览。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractItemView,
+    QAbstractSlider,
+    QAbstractSpinBox,
+    QComboBox,
     QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtGui import QColor
 
 from ui.theme.fonts import display_font
 from ui.theme.icons import (
@@ -25,13 +31,89 @@ from ui.theme.icons import (
     glyph_icon,
     glyph_pixmap,
 )
-from ui.theme.theme_manager import ensure_theme, get_current_theme
-from ui.widgets.smooth_label import SmoothLabel
+from ui.theme.theme_manager import ensure_theme, get_current_theme, get_theme_notifier
 from ui.theme.tokens import DIALOG_WIDTH
+from ui.widgets.smooth_label import SmoothLabel
+
+_NON_DRAGGABLE_TYPES = (
+    QAbstractButton,
+    QLineEdit,
+    QTextEdit,
+    QPlainTextEdit,
+    QComboBox,
+    QAbstractSpinBox,
+    QAbstractItemView,
+    QAbstractSlider,
+)
+
+
+def _theme_is_dark(theme) -> bool:
+    return bool(
+        getattr(
+            theme,
+            "is_dark",
+            "dark" in (getattr(theme, "name", "") or "").lower(),
+        )
+    )
+
+
+def _destroy_scrim(scrim: _ModalScrim | None) -> None:
+    if scrim is None:
+        return
+    try:
+        host = scrim.parentWidget()
+        if host is not None:
+            host.removeEventFilter(scrim)
+    except RuntimeError:
+        pass
+    try:
+        scrim.hide()
+        scrim.setParent(None)
+        scrim.deleteLater()
+    except RuntimeError:
+        pass
+
+
+class _ModalScrim(QWidget):
+    """覆盖顶层父窗口的柔和半透明压暗遮罩（随父窗缩放自动贴合）。"""
+
+    def __init__(self, host: QWidget):
+        super().__init__(host)
+        self.setObjectName("ModalScrim")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setGeometry(host.rect())
+        host.installEventFilter(self)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        theme = get_current_theme()
+        color = QColor("#68000000" if _theme_is_dark(theme) else "#50000000")
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.fillRect(self.rect(), color)
+        painter.end()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.parentWidget() and event.type() in (
+            QEvent.Type.Resize,
+            QEvent.Type.Show,
+        ):
+            host = self.parentWidget()
+            if host is not None:
+                self.setGeometry(host.rect())
+                self.raise_()
+        return super().eventFilter(obj, event)
 
 
 class ContentDialog(QDialog):
-    """无边框圆角对话框：标题 + 说明 + 自定义内容 + 右下角按钮。"""
+    """无边框圆角对话框：标题 + 说明 + 自定义内容 + 右下角按钮。
+
+    支持：
+    - 顶层父窗口全窗烟熏压暗遮罩（show 挂载，hide/done/销毁 100% 干净移除）；
+    - 标题区与卡片空白处左键按住拖拽移动；
+    - 投影阴影色自动跟随当前主题 Tokens.shadow。
+    """
 
     def __init__(
         self,
@@ -51,17 +133,22 @@ class ContentDialog(QDialog):
         self.setMinimumWidth(width)
         self.resize(width, 200)
 
+        self._scrim: _ModalScrim | None = None
+        self._scrim_ref: list[_ModalScrim | None] = [None]
+        self._drag_active: bool = False
+        self._drag_offset: QPoint = QPoint()
+
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 24, 24, 24)
         outer.setSpacing(0)
 
         self.card = QFrame(self)
         self.card.setObjectName("DialogCard")
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 70))
-        self.card.setGraphicsEffect(shadow)
+        self._shadow = QGraphicsDropShadowEffect(self.card)
+        self._shadow.setBlurRadius(28)
+        self._shadow.setOffset(0, 8)
+        self._apply_shadow_color()
+        self.card.setGraphicsEffect(self._shadow)
         outer.addWidget(self.card)
 
         card = QVBoxLayout(self.card)
@@ -109,6 +196,151 @@ class ContentDialog(QDialog):
 
         self.btn_cancel.clicked.connect(self.reject)
         self.btn_confirm.clicked.connect(self.accept)
+
+        self._theme_connected = False
+        try:
+            get_theme_notifier().theme_changed.connect(self._on_dialog_theme_changed)
+            self._theme_connected = True
+        except Exception:
+            self._theme_connected = False
+
+    # ---------- 主题投影 ----------
+    def _apply_shadow_color(self) -> None:
+        theme = get_current_theme()
+        shadow_hex = getattr(theme, "shadow", "") or "#000000"
+        color = QColor(shadow_hex)
+        if not color.isValid():
+            color = QColor(0, 0, 0, 70)
+        elif color.alpha() == 255:
+            color.setAlpha(155 if _theme_is_dark(theme) else 125)
+        self._shadow.setColor(color)
+
+    def _on_dialog_theme_changed(self, _mode: str) -> None:
+        try:
+            theme = get_current_theme()
+            self._apply_shadow_color()
+            self.title_label.set_text_color(theme.text)
+            if self._scrim is not None:
+                self._scrim.update()
+            self.update()
+        except RuntimeError:
+            pass
+
+    def _disconnect_theme_signal(self) -> None:
+        if getattr(self, "_theme_connected", False):
+            self._theme_connected = False
+            try:
+                get_theme_notifier().theme_changed.disconnect(self._on_dialog_theme_changed)
+            except (RuntimeError, TypeError):
+                pass
+
+    # ---------- 父窗烟熏遮罩（Modal Scrim） ----------
+    def _resolve_scrim_host(self) -> QWidget | None:
+        parent = self.parentWidget()
+        if parent is None:
+            return None
+        try:
+            host = parent.window()
+        except RuntimeError:
+            return None
+        if host is None or host is self:
+            return None
+        return host
+
+    def _attach_scrim(self) -> None:
+        if self._scrim is not None:
+            try:
+                host = self._scrim.parentWidget()
+                if host is not None:
+                    self._scrim.setGeometry(host.rect())
+                self._scrim.show()
+                self._scrim.raise_()
+                return
+            except RuntimeError:
+                self._scrim = None
+
+        host = self._resolve_scrim_host()
+        if host is None:
+            return
+        try:
+            scrim = _ModalScrim(host)
+            scrim.show()
+            scrim.raise_()
+            self._scrim = scrim
+            self._scrim_ref[0] = scrim
+        except RuntimeError:
+            self._scrim = None
+            self._scrim_ref[0] = None
+
+    def _detach_scrim(self) -> None:
+        scrim = getattr(self, "_scrim", None) or self._scrim_ref[0]
+        self._scrim = None
+        self._scrim_ref[0] = None
+        _destroy_scrim(scrim)
+
+    # ---------- 鼠标拖拽移动 ----------
+    def _is_draggable_target(self, child: QWidget | None) -> bool:
+        cur = child
+        while cur is not None and cur is not self:
+            if isinstance(cur, _NON_DRAGGABLE_TYPES):
+                return False
+            if isinstance(cur, QLabel):
+                flags = cur.textInteractionFlags()
+                if flags & (
+                    Qt.TextInteractionFlag.TextSelectableByMouse
+                    | Qt.TextInteractionFlag.LinksAccessibleByMouse
+                ):
+                    return False
+            cur = cur.parentWidget()
+        return True
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            local_pos = event.position().toPoint()
+            child = self.childAt(local_pos)
+            if self._is_draggable_target(child):
+                self._drag_active = True
+                self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_active and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_active:
+            self._drag_active = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    # ---------- 生命周期 ----------
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._apply_shadow_color()
+        self._attach_scrim()
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._drag_active = False
+        self._detach_scrim()
+        super().hideEvent(event)
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self._drag_active = False
+        self._detach_scrim()
+        self._disconnect_theme_signal()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._drag_active = False
+        self._detach_scrim()
+        self._disconnect_theme_signal()
+        super().closeEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent):  # noqa: N802
         if event.key() == Qt.Key.Key_Escape:

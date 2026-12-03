@@ -7,12 +7,15 @@
 
 本控件只用于大号粗体标题（页面标题 / 对话框标题 / 拖放卡标题），
 正文仍走系统 ClearType，保持小字号下的清晰度。
+未显式锁死自定义固定颜色时，自动跟随当前主题的 `text` 令牌并在换肤时实时重绘。
 """
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPalette
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QLabel, QWidget
+
+from ui.theme.theme_manager import get_current_theme, get_theme_notifier
 
 
 class SmoothLabel(QLabel):
@@ -25,17 +28,29 @@ class SmoothLabel(QLabel):
         color: QColor | str | None = None,
     ):
         super().__init__(text, parent)
-        self._text_color = QColor(color) if color is not None else None
+        self._text_color: QColor | None = QColor(color) if color is not None else None
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+        get_theme_notifier().theme_changed.connect(self._on_theme_changed)
 
-    def set_text_color(self, color: QColor | str) -> None:
-        self._text_color = QColor(color)
+    def _on_theme_changed(self, _mode: str) -> None:
+        if self._text_color is None:
+            try:
+                self.update()
+            except RuntimeError:
+                try:
+                    get_theme_notifier().theme_changed.disconnect(self._on_theme_changed)
+                except (RuntimeError, TypeError):
+                    pass
+
+    def set_text_color(self, color: QColor | str | None) -> None:
+        """设置固定文字色；传 None 恢复自动跟随当前主题 text 令牌。"""
+        self._text_color = QColor(color) if color is not None else None
         self.update()
 
     def text_color(self) -> QColor:
         if self._text_color is not None:
             return QColor(self._text_color)
-        return self.palette().color(QPalette.ColorRole.WindowText)
+        return QColor(get_current_theme().text)
 
     # QLabel 的接口保持不变：setText / text / setFont / alignment 都照旧可用
     def paintEvent(self, event) -> None:  # noqa: N802

@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -19,9 +22,13 @@ from PySide6.QtWidgets import (
 
 from core.engine import resolve_bandizip_cli
 from core.sandbox import SandboxManager
+from core.version import APP_NAME, DISPLAY_NAME, __version__
 from data.config_manager import ConfigManager
-from ui.theme.fonts import display_font
-from ui.theme.icons import ICON_DELETE, ICON_REFRESH, glyph_icon
+import ui.theme.theme_manager as _theme_manager_mod
+import ui.theme.tokens as _tokens_mod
+from ui.theme.fonts import display_font, text_font
+from ui.theme.tokens import PAGE_MARGIN
+from ui.theme.icons import ICON_CHECK, ICON_DELETE, ICON_REFRESH, glyph_icon, glyph_pixmap
 from ui.theme.theme_manager import (
     ensure_theme,
     get_current_theme,
@@ -54,7 +61,193 @@ DELETE_SOURCE_MODE_ITEMS = [
     ("移至 Windows 回收站（推荐）", "recycle_bin"),
     ("永久物理删除（不可恢复）", "permanent"),
 ]
-THEME_ITEMS = [("浅色模式", "light"), ("深色模式", "dark")]
+_FALLBACK_THEME_REGISTRY: list[tuple[str, str, str, tuple[str, str, str]]] = [
+    ("light", "经典浅色", "纯净雾白", ("#F6F8FA", "#0E7490", "#D6EEF5")),
+    ("dark", "经典深色", "深邃暗夜", ("#1C2126", "#22B8CF", "#1A3A44")),
+    ("monet_waterlilies", "莫奈·睡莲晨雾", "雾蓝灰青", ("#EDF2F7", "#3B7A8C", "#D8C4DC")),
+    ("monet_giverny", "莫奈·吉维尼花园", "鼠尾草暖米", ("#F4F3EC", "#4A7C62", "#E8C8B8")),
+    ("monet_twilight", "莫奈·暮色鸢尾", "夜幕柔紫", ("#1C1D29", "#8EA4E8", "#4A3F6E")),
+    ("monet_wallpaper", "莫奈·壁纸拾色", "随桌面壁纸生成", ("#EEF2F6", "#5A7D9A", "#D4C2D8")),
+]
+
+
+def _get_theme_registry() -> list[tuple[str, str, str, tuple[str, str, str]]]:
+    reg = getattr(_tokens_mod, "THEME_REGISTRY", None)
+    if isinstance(reg, (list, tuple)) and len(reg) > 0:
+        return list(reg)
+    return list(_FALLBACK_THEME_REGISTRY)
+
+
+def _normalize_theme_id(raw_mode: str | None) -> str:
+    text = str(raw_mode or "light").strip().lower()
+    if text == "v2-dark":
+        text = "dark"
+    elif text == "v2-light":
+        text = "light"
+    valid_ids = {item[0] for item in _get_theme_registry()}
+    return text if text in valid_ids else "light"
+
+
+THEME_ITEMS = [(display_name, theme_id) for theme_id, display_name, _sub, _colors in _get_theme_registry()]
+
+
+class _ThemeSwatchCard(QPushButton):
+    """可视化主题色卡：展示三色迷你调色圆环、主题名与副标题，选中态带强调色描边。"""
+
+    def __init__(
+        self,
+        theme_id: str,
+        display_name: str,
+        subtitle: str,
+        palette: tuple[str, str, str],
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.theme_id = theme_id
+        self.display_name = display_name
+        self.subtitle = subtitle
+        self._palette = palette
+        self._hovered = False
+
+        self.setObjectName("ThemeSwatchCard")
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(64)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setToolTip(f"{display_name} — {subtitle}")
+        self.setAccessibleName(display_name)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(180, 64)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(140, 64)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def _effective_palette(self) -> tuple[QColor, QColor, QColor]:
+        bg_hex, accent_hex, bloom_hex = self._palette
+        if self.theme_id == "monet_wallpaper" and self.isChecked():
+            cur = get_current_theme()
+            bg_c = QColor(cur.window)
+            accent_c = QColor(cur.accent)
+            bloom_raw = QColor(getattr(cur, "bloom_secondary", "") or getattr(cur, "bloom_primary", "") or bloom_hex)
+            if not bloom_raw.isValid() or bloom_raw.alpha() == 0:
+                bloom_c = QColor(bloom_hex)
+            else:
+                bloom_c = QColor(bloom_raw.red(), bloom_raw.green(), bloom_raw.blue(), 255)
+            return (
+                bg_c if bg_c.isValid() else QColor(bg_hex),
+                accent_c if accent_c.isValid() else QColor(accent_hex),
+                bloom_c if bloom_c.isValid() else QColor(bloom_hex),
+            )
+        return QColor(bg_hex), QColor(accent_hex), QColor(bloom_hex)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        theme = get_current_theme()
+        checked = self.isChecked()
+        radius = float(max(6, int(getattr(theme, "card_radius", 6) or 6)))
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        # ---- 卡片底色与边框 ----
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        if checked:
+            fill = QColor(theme.accent_tint)
+            border = QColor(theme.accent)
+            border_w = 1.8
+        elif self._hovered:
+            fill = QColor(theme.control_hover)
+            border = QColor(theme.accent)
+            border_w = 1.0
+        else:
+            fill = QColor(theme.control)
+            border = QColor(theme.card_border)
+            border_w = 1.0
+
+        painter.setBrush(fill)
+        painter.setPen(QPen(border, border_w))
+        painter.drawRoundedRect(rect, radius, radius)
+
+        # ---- 左侧三色迷你色环预览 ----
+        bg_c, accent_c, bloom_c = self._effective_palette()
+        swatch_d = 30.0
+        sx = 12.0
+        sy = (self.height() - swatch_d) / 2.0
+        swatch_rect = QRectF(sx, sy, swatch_d, swatch_d)
+
+        painter.save()
+        clip_path = QPainterPath()
+        clip_path.addEllipse(swatch_rect)
+        painter.setClipPath(clip_path)
+
+        # 底色圆
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bg_c)
+        painter.drawRect(swatch_rect)
+
+        # 右下伴色弧（印象派冷暖伴色）
+        bloom_dot = QRectF(sx + swatch_d * 0.34, sy + swatch_d * 0.32, swatch_d * 0.85, swatch_d * 0.85)
+        painter.setBrush(bloom_c)
+        painter.drawEllipse(bloom_dot)
+
+        # 左上/中心强调色点
+        accent_r = swatch_d * 0.28
+        painter.setBrush(accent_c)
+        painter.drawEllipse(QPointF(sx + swatch_d * 0.36, sy + swatch_d * 0.38), accent_r, accent_r)
+        painter.restore()
+
+        # 色环外框描边
+        ring_pen_color = QColor(theme.accent if checked else theme.card_border)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(ring_pen_color, 1.3 if checked else 1.0))
+        painter.drawEllipse(swatch_rect)
+
+        # ---- 右侧主标题与副标题 ----
+        text_left = int(sx + swatch_d + 10)
+        right_pad = 26 if checked else 10
+        text_w = max(20, self.width() - text_left - right_pad)
+
+        title_f = text_font(13, QFont.Weight.DemiBold if checked else QFont.Weight.Medium)
+        painter.setFont(title_f)
+        painter.setPen(QColor(theme.text))
+        title_rect = QRectF(text_left, 11.0, text_w, 20.0)
+        title_elided = painter.fontMetrics().elidedText(
+            self.display_name, Qt.TextElideMode.ElideRight, int(text_w)
+        )
+        painter.drawText(title_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), title_elided)
+
+        sub_f = text_font(11, QFont.Weight.Normal)
+        painter.setFont(sub_f)
+        painter.setPen(QColor(theme.text2))
+        sub_rect = QRectF(text_left, 33.0, text_w, 18.0)
+        sub_elided = painter.fontMetrics().elidedText(
+            self.subtitle, Qt.TextElideMode.ElideRight, int(text_w)
+        )
+        painter.drawText(sub_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), sub_elided)
+
+        # ---- 选中态右上角强调色对勾徽章 ----
+        if checked:
+            badge_d = 16.0
+            bx = self.width() - badge_d - 8.0
+            by = 8.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.accent))
+            painter.drawEllipse(QRectF(bx, by, badge_d, badge_d))
+            pm = glyph_pixmap(ICON_CHECK, theme.accent_text, 10, dpr=self.devicePixelRatioF() or 2.0)
+            painter.drawPixmap(int(bx + 3), int(by + 3), 10, 10, pm)
+
+        painter.end()
 
 
 def parse_ad_filter_patterns(raw_text: str) -> list[str]:
@@ -76,6 +269,7 @@ class SettingsPage(QWidget):
     """设置页。任何控件变更立即写入单个配置键并保存。"""
 
     settingsChanged = Signal(str)
+    check_update_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -85,8 +279,15 @@ class SettingsPage(QWidget):
         self._config = ConfigManager()
         self._sandbox_mgr = SandboxManager()
         self._is_loading = True
+        self._save_dirty = False
 
-        # 并发数防抖：写盘立即，reload_config 延迟 400ms 只发一次
+        # NumberBox 高频写盘防抖：内存 config.set 同步立即生效，磁盘 config.save 延迟 200ms 合并落盘
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(200)
+        self._save_timer.timeout.connect(self._flush_pending_save)
+
+        # 并发数防抖：reload_config 延迟 400ms 只发一次
         self._reload_timer = QTimer(self)
         self._reload_timer.setSingleShot(True)
         self._reload_timer.setInterval(400)
@@ -103,7 +304,13 @@ class SettingsPage(QWidget):
 
         get_theme_notifier().theme_changed.connect(self._on_theme_changed)
 
+    def hideEvent(self, event):  # noqa: N802
+        self._flush_pending_save()
+        super().hideEvent(event)
+
     def closeEvent(self, event):  # noqa: N802
+        self._flush_pending_save()
+        self._save_timer.stop()
         self._reload_timer.stop()
         self._reset_status_timer.stop()
         try:
@@ -125,7 +332,7 @@ class SettingsPage(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         root.addWidget(self.scroll)
 
-        holder = CenteredColumn(parent=self.scroll)
+        holder = CenteredColumn(margins=(PAGE_MARGIN, 8, PAGE_MARGIN, 24), parent=self.scroll)
         self.column = holder.body
         self.column.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         col = QVBoxLayout(self.column)
@@ -276,10 +483,48 @@ class SettingsPage(QWidget):
         col.addWidget(self.grp_system)
 
         # ---- 分组：外观 ----
-        self.grp_appearance = SettingsGroup("外观", "实时切换浅色或深色界面主题。", self.column)
-        self.combo_theme = combo_with_items(THEME_ITEMS, self)
-        self.row_theme = SettingRow("界面主题", "切换后立即生效并自动持久化保存", self.combo_theme)
+        self.grp_appearance = SettingsGroup(
+            "外观", "内置经典与莫奈艺术主题，支持桌面壁纸实时拾色。", self.column
+        )
+
+        theme_ctrl = QWidget(self)
+        theme_ctrl_lay = QHBoxLayout(theme_ctrl)
+        theme_ctrl_lay.setContentsMargins(0, 0, 0, 0)
+        theme_ctrl_lay.setSpacing(8)
+
+        self.btn_refresh_wallpaper = QPushButton("重新拾色", theme_ctrl)
+        self.btn_refresh_wallpaper.setObjectName("Secondary")
+        self.btn_refresh_wallpaper.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_wallpaper.setFixedHeight(30)
+        self.btn_refresh_wallpaper.setIconSize(QSize(14, 14))
+        self.btn_refresh_wallpaper.setToolTip("重新从当前桌面壁纸提取莫奈配色")
+        self.btn_refresh_wallpaper.setVisible(False)
+        theme_ctrl_lay.addWidget(self.btn_refresh_wallpaper)
+
+        self.combo_theme = combo_with_items(THEME_ITEMS, theme_ctrl)
+        self.combo_theme.setMinimumWidth(180)
+        theme_ctrl_lay.addWidget(self.combo_theme)
+
+        self.row_theme = SettingRow("界面主题", "切换后立即生效并自动持久化保存", theme_ctrl)
         self.grp_appearance.add_row(self.row_theme)
+
+        self.theme_swatch_panel = QWidget(self)
+        swatch_grid = QGridLayout(self.theme_swatch_panel)
+        swatch_grid.setContentsMargins(16, 14, 16, 14)
+        swatch_grid.setHorizontalSpacing(10)
+        swatch_grid.setVerticalSpacing(10)
+
+        self.theme_cards: dict[str, _ThemeSwatchCard] = {}
+        self._theme_card_group = QButtonGroup(self)
+        self._theme_card_group.setExclusive(True)
+        for idx, (theme_id, display_name, subtitle, palette) in enumerate(_get_theme_registry()):
+            card = _ThemeSwatchCard(theme_id, display_name, subtitle, palette, self.theme_swatch_panel)
+            self.theme_cards[theme_id] = card
+            self._theme_card_group.addButton(card, idx)
+            swatch_grid.addWidget(card, idx // 3, idx % 3)
+            card.clicked.connect(lambda _checked=False, tid=theme_id: self._on_theme_card_clicked(tid))
+
+        self.grp_appearance.add_row(self.theme_swatch_panel)
         col.addWidget(self.grp_appearance)
 
         # ---- 分组：高级选项 ----
@@ -321,6 +566,41 @@ class SettingsPage(QWidget):
         )
         self.grp_advanced.add_row(self.row_reset)
         col.addWidget(self.grp_advanced)
+
+        # ---- 分组：关于与更新 ----
+        self.grp_about = SettingsGroup("关于与更新", "查看应用版本并配置在线更新策略。", self.column)
+
+        self.btn_check_update = QPushButton("检查更新", self)
+        self.btn_check_update.setObjectName("Secondary")
+        self.btn_check_update.setMinimumWidth(96)
+        self.btn_check_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.row_version = SettingRow(
+            "当前版本",
+            f"{APP_NAME} ({DISPLAY_NAME}) v{__version__}",
+            self.btn_check_update,
+        )
+        self.grp_about.add_row(self.row_version)
+
+        self.cb_auto_check_update = ToggleSwitch("", self)
+        self.row_auto_check_update = SettingRow(
+            "启动时自动检查更新",
+            "启动后静默检测新版本（每 12 小时最多检查一次）",
+            self.cb_auto_check_update,
+        )
+        self.grp_about.add_row(self.row_auto_check_update)
+
+        self.edit_update_mirror = QLineEdit(self)
+        self.edit_update_mirror.setPlaceholderText("留空直连/跟随系统代理，如 https://ghfast.top/")
+        self.edit_update_mirror.setMinimumWidth(240)
+        self.edit_update_mirror.setMaximumWidth(360)
+        self.row_update_mirror = SettingRow(
+            "GitHub 下载加速前缀（可选）",
+            "无法直连 GitHub 时可填写镜像前缀，回车或失去焦点自动保存",
+            self.edit_update_mirror,
+        )
+        self.grp_about.add_row(self.row_update_mirror)
+        col.addWidget(self.grp_about)
+
         col.addStretch(1)
 
         self.scroll.setWidget(holder)
@@ -342,10 +622,14 @@ class SettingsPage(QWidget):
         self.cb_watch_folder.toggled.connect(self._on_watch_folder_toggled)
         self.picker_watch_folder.path_changed.connect(self._on_watch_folder_path_changed)
         self.combo_theme.currentIndexChanged.connect(self._on_theme_combo_changed)
+        self.btn_refresh_wallpaper.clicked.connect(self._on_refresh_wallpaper_clicked)
         self.cb_nested_limit_confirm.toggled.connect(self._on_nested_limit_confirm_toggled)
         self.spin_nested_confirm_limit.valueChanged.connect(self._on_nested_confirm_limit_changed)
         self.btn_clean_cache.clicked.connect(self._on_clean_cache_clicked)
         self.btn_reset_defaults.clicked.connect(self._on_reset_defaults_clicked)
+        self.btn_check_update.clicked.connect(self._on_check_update_clicked)
+        self.cb_auto_check_update.toggled.connect(self._on_auto_check_update_toggled)
+        self.edit_update_mirror.editingFinished.connect(self._on_update_mirror_finished)
 
         self._refresh_icons()
 
@@ -353,14 +637,21 @@ class SettingsPage(QWidget):
         theme = get_current_theme()
         self.btn_clean_cache.setIcon(glyph_icon(ICON_DELETE, theme.danger, 16))
         self.btn_reset_defaults.setIcon(glyph_icon(ICON_REFRESH, theme.text2, 16))
+        self.btn_check_update.setIcon(glyph_icon(ICON_REFRESH, theme.text2, 16))
+        if hasattr(self, "btn_refresh_wallpaper"):
+            self.btn_refresh_wallpaper.setIcon(glyph_icon(ICON_REFRESH, theme.text2, 14))
 
-    def _on_theme_changed(self, _mode: str):
+    def _on_theme_changed(self, mode: str):
         theme = get_current_theme()
         self._refresh_icons()
         for lbl in self.findChildren(SmoothLabel):
             lbl.set_text_color(theme.text)
         for picker in self.findChildren(PathPicker):
             picker._refresh_icon()
+        norm = _normalize_theme_id(mode)
+        self._sync_theme_controls(norm)
+        for card in self.theme_cards.values():
+            card.update()
         repolish(self)
         self.update()
 
@@ -405,9 +696,30 @@ class SettingsPage(QWidget):
         self._reset_status_timer.start()
 
     # ------------------------------------------------------------- 读写
+    def _flush_pending_save(self):
+        """立即将防抖队列中的内存配置更改落盘。"""
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+        if self._save_dirty:
+            self._save_dirty = False
+            self._config.save()
+            self._set_status_saved()
+
+    def _commit_debounced_save(self, key: str, value, emit_signal: bool = True):
+        """同步更新内存配置，仅对磁盘写盘做 200ms 防抖合并（供 NumberBox 高频触发使用）。"""
+        self._set_status_saving()
+        self._config.set(key, value)
+        self._save_dirty = True
+        self._save_timer.start()
+        if emit_signal:
+            self.settingsChanged.emit(key)
+
     def _commit(self, key: str, value):
         """只写一个键并立即落盘，然后广播变更。"""
         self._set_status_saving()
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+        self._save_dirty = False
         self._config.set(key, value)
         self._config.save()
         self._set_status_saved()
@@ -475,13 +787,18 @@ class SettingsPage(QWidget):
             self.picker_watch_folder.set_path(cfg.get("watch_folder_path", ""))
             self.row_watch_folder_path.set_error("")
 
-            theme_mode = str(cfg.get("theme", "light") or "light").strip().lower()
-            theme_idx = self.combo_theme.findData("dark" if theme_mode in ("dark", "v2-dark") else "light")
-            self.combo_theme.setCurrentIndex(theme_idx if theme_idx >= 0 else 0)
+            theme_mode = _normalize_theme_id(cfg.get("theme", "light"))
+            self._sync_theme_controls(theme_mode)
 
             self.cb_nested_limit_confirm.setChecked(bool(cfg.get("enable_nested_limit_confirm", True)))
             nested_limit = cfg.get("nested_confirm_limit", 10)
             self.spin_nested_confirm_limit.setValue(int(10 if nested_limit is None else nested_limit))
+
+            self.cb_auto_check_update.setChecked(bool(cfg.get("auto_check_update", True)))
+            mirror_prefix = str(cfg.get("update_mirror_prefix", "") or "").strip()
+            self.edit_update_mirror.setText(mirror_prefix)
+            self.edit_update_mirror.setToolTip(mirror_prefix)
+            self.row_update_mirror.set_error("")
 
             self._sync_custom_state()
             self._sync_ad_filter_state()
@@ -607,20 +924,18 @@ class SettingsPage(QWidget):
     def _on_workers_changed(self, value: int):
         if self._is_loading:
             return
-        self._config.set("max_workers", int(value))
-        self._config.save()
-        self._set_status_saved()
+        self._commit_debounced_save("max_workers", int(value), emit_signal=False)
         self._reload_timer.start()
 
     def _on_scan_depth_changed(self, value: int):
         if self._is_loading:
             return
-        self._commit("max_scan_depth", int(value))
+        self._commit_debounced_save("max_scan_depth", int(value))
 
     def _on_min_size_changed(self, value: int):
         if self._is_loading:
             return
-        self._commit("min_file_size_mb", int(value))
+        self._commit_debounced_save("min_file_size_mb", int(value))
 
     def _on_delete_source_mode_changed(self, _index: int):
         if self._is_loading:
@@ -680,12 +995,61 @@ class SettingsPage(QWidget):
         self.row_watch_folder_path.set_error("")
         self._commit("watch_folder_path", path)
 
+    def _sync_theme_controls(self, theme_id: str) -> None:
+        """静默同步主题下拉框、主题色卡选中态与壁纸重新拾色按钮可见性。"""
+        norm = _normalize_theme_id(theme_id)
+        self.combo_theme.blockSignals(True)
+        idx = self.combo_theme.findData(norm)
+        self.combo_theme.setCurrentIndex(idx if idx >= 0 else 0)
+        self.combo_theme.blockSignals(False)
+
+        self._theme_card_group.blockSignals(True)
+        for tid, card in self.theme_cards.items():
+            card.blockSignals(True)
+            card.setChecked(tid == norm)
+            card.blockSignals(False)
+            card.update()
+        self._theme_card_group.blockSignals(False)
+
+        if hasattr(self, "btn_refresh_wallpaper"):
+            self.btn_refresh_wallpaper.setVisible(norm == "monet_wallpaper")
+
+    def _apply_theme_selection(self, mode: str) -> None:
+        norm = _normalize_theme_id(mode)
+        self._sync_theme_controls(norm)
+        self._commit("theme", norm)
+        set_theme(norm)
+
     def _on_theme_combo_changed(self, _index: int):
         if self._is_loading:
             return
         mode = self.combo_theme.currentData() or "light"
-        self._commit("theme", mode)
-        set_theme(mode)
+        self._apply_theme_selection(mode)
+
+    def _on_theme_card_clicked(self, theme_id: str):
+        if self._is_loading:
+            return
+        self._apply_theme_selection(theme_id)
+
+    def _on_refresh_wallpaper_clicked(self):
+        mgr_cls = getattr(_theme_manager_mod, "ThemeManager", None)
+        refreshed = False
+        if mgr_cls is not None and hasattr(mgr_cls, "instance"):
+            mgr = mgr_cls.instance()
+            if hasattr(mgr, "refresh_dynamic_theme"):
+                mgr.refresh_dynamic_theme()
+                refreshed = True
+        if not refreshed:
+            fn = getattr(_theme_manager_mod, "refresh_dynamic_theme", None)
+            if callable(fn):
+                fn()
+                refreshed = True
+        if not refreshed:
+            set_theme("monet_wallpaper")
+        for card in self.theme_cards.values():
+            card.update()
+        self._set_status("✓ 已重新拾取壁纸配色", "saved")
+        self._reset_status_timer.start()
 
     def _on_nested_limit_confirm_toggled(self, checked: bool):
         if self._is_loading:
@@ -696,9 +1060,22 @@ class SettingsPage(QWidget):
     def _on_nested_confirm_limit_changed(self, value: int):
         if self._is_loading:
             return
-        self._commit("nested_confirm_limit", int(value))
+        self._commit_debounced_save("nested_confirm_limit", int(value))
 
     def _on_clean_cache_clicked(self):
+        has_active = (
+            bool(self._sandbox_mgr.has_active_sandboxes())
+            if hasattr(self._sandbox_mgr, "has_active_sandboxes")
+            else bool(getattr(self._sandbox_mgr, "_active_sandboxes", None))
+        )
+        if has_active:
+            QMessageBox.warning(
+                self,
+                "无法清空缓存",
+                "当前有正在进行的解压任务，请先等待任务完成或手动中止后再清空缓存。",
+            )
+            return
+
         reply = QMessageBox.question(
             self,
             "确认清空",
@@ -721,11 +1098,44 @@ class SettingsPage(QWidget):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+        self._save_dirty = False
         self._config.reset_defaults()
         self.reload_from_config()
         set_theme(self._config.get("theme", "light"))
         self._set_status_reset()
         self.settingsChanged.emit("reset_defaults")
+
+    def set_update_checking(self, checking: bool) -> None:
+        """设置「检查更新」按钮的检查中防连点状态（供 MainWindow 统一控制）。"""
+        is_checking = bool(checking)
+        self.btn_check_update.setEnabled(not is_checking)
+        self.btn_check_update.setText("检查中…" if is_checking else "检查更新")
+
+    def _on_check_update_clicked(self):
+        if not self.btn_check_update.isEnabled():
+            return
+        self.set_update_checking(True)
+        self.check_update_requested.emit()
+
+    def _on_auto_check_update_toggled(self, checked: bool):
+        if self._is_loading:
+            return
+        self._commit("auto_check_update", bool(checked))
+
+    def _on_update_mirror_finished(self):
+        if self._is_loading:
+            return
+        raw = self.edit_update_mirror.text().strip()
+        if raw and not raw.lower().startswith(("http://", "https://")):
+            self.row_update_mirror.set_error("加速前缀须以 http:// 或 https:// 开头")
+            self._set_status_invalid()
+            return
+        self.row_update_mirror.set_error("")
+        self.edit_update_mirror.setText(raw)
+        self.edit_update_mirror.setToolTip(raw)
+        self._commit("update_mirror_prefix", raw)
 
     # ------------------------------------------------------------- 兼容层
     def flush(self) -> bool:
@@ -785,16 +1195,26 @@ class SettingsPage(QWidget):
         else:
             self.row_watch_folder_path.set_error("")
 
+        mirror_prefix = self.edit_update_mirror.text().strip()
+        if mirror_prefix and not mirror_prefix.lower().startswith(("http://", "https://")):
+            self.row_update_mirror.set_error("加速前缀须以 http:// 或 https:// 开头")
+            ok = False
+        else:
+            self.row_update_mirror.set_error("")
+
         if not ok:
             self._set_status_invalid()
             return False
 
-        prev_theme = str(self._config.get("theme", "light") or "light").strip().lower()
+        prev_theme = _normalize_theme_id(self._config.get("theme", "light"))
         del_mode = self.combo_delete_source_mode.currentData() or "keep"
         patterns = parse_ad_filter_patterns(self.edit_ad_patterns.text())
-        theme_mode = self.combo_theme.currentData() or "light"
+        theme_mode = _normalize_theme_id(self.combo_theme.currentData() or "light")
 
         self._set_status_saving()
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+        self._save_dirty = False
         self._config.set("default_engine", self.combo_engine.currentData() or "bandizip")
         self._config.set("output_mode", mode)
         self._config.set("custom_output_path", custom)
@@ -812,6 +1232,8 @@ class SettingsPage(QWidget):
         self._config.set("theme", theme_mode)
         self._config.set("enable_nested_limit_confirm", bool(self.cb_nested_limit_confirm.isChecked()))
         self._config.set("nested_confirm_limit", int(self.spin_nested_confirm_limit.value()))
+        self._config.set("auto_check_update", bool(self.cb_auto_check_update.isChecked()))
+        self._config.set("update_mirror_prefix", mirror_prefix)
         self._config.save()
 
         if prev_theme != theme_mode:

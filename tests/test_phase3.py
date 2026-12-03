@@ -207,7 +207,7 @@ class _FakeZipOnlyOffsetZeroEngine(BaseEngine):
 
 
 class TestPhase3ConfigAndDeleteModeCompat(_IsolatedConfigMixin, unittest.TestCase):
-    """验证 DEFAULT_CONFIG 19 键一致性、旧配置迁移以及 delete_source_mode 双向同步。"""
+    """验证 DEFAULT_CONFIG 22 键一致性、旧配置迁移以及 delete_source_mode 双向同步。"""
 
     def setUp(self):
         self._setup_isolated_env("sb_p3_cfg_")
@@ -216,7 +216,7 @@ class TestPhase3ConfigAndDeleteModeCompat(_IsolatedConfigMixin, unittest.TestCas
         self._teardown_isolated_env()
 
     def test_default_config_keys_match_example_json(self):
-        self.assertEqual(len(DEFAULT_CONFIG), 19)
+        self.assertEqual(len(DEFAULT_CONFIG), 22)
         self.assertNotIn("disguise_min_size_mb", DEFAULT_CONFIG)
         self.assertEqual(DEFAULT_CONFIG["min_file_size_mb"], 50)
 
@@ -233,6 +233,9 @@ class TestPhase3ConfigAndDeleteModeCompat(_IsolatedConfigMixin, unittest.TestCas
         self.assertIs(DEFAULT_CONFIG["enable_watch_folder"], False)
         self.assertEqual(DEFAULT_CONFIG["watch_folder_path"], "")
         self.assertEqual(DEFAULT_CONFIG["theme"], "light")
+        self.assertIs(DEFAULT_CONFIG["auto_check_update"], True)
+        self.assertEqual(DEFAULT_CONFIG["update_mirror_prefix"], "")
+        self.assertEqual(DEFAULT_CONFIG["ignored_update_version"], "")
 
     def test_load_legacy_config_migration(self):
         # 场景 1：旧配置仅有 delete_source_after_extract=True，缺失全部 P2 键
@@ -428,14 +431,17 @@ class TestPhase3SevenZipEngineAndDiscovery(_IsolatedConfigMixin, unittest.TestCa
             "Path = empty.txt\n"
             "Folder = -\n"
             "Size = 0\n"
+            "Encrypted = +\n"
             "\n"
             "Path = big_video.bin\n"
             "Folder = -\n"
             "Size = 999999\n"
+            "Encrypted = +\n"
             "\n"
             "Path = docs/small.txt\n"
             "Folder = -\n"
             "Size = 42\n"
+            "Encrypted = +\n"
         )
         calls_mem: list[list[str]] = []
 

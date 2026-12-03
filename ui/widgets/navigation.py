@@ -5,7 +5,8 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.version import __version__
 from ui.theme.icons import (
     ICON_KEY,
     ICON_SETTINGS,
@@ -27,13 +29,36 @@ from ui.theme.theme_manager import get_current_theme, repolish
 from ui.theme.tokens import NAV_COLLAPSED_WIDTH, NAV_WIDTH
 
 
+class _UpdateDot(QWidget):
+    """小巧克制的主题强调色圆点徽标（纯 PySide6 自绘，兼容浅/深色与莫奈主题）。"""
+
+    def __init__(self, diameter: int = 7, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._diameter = int(diameter)
+        self.setFixedSize(self._diameter + 2, self._diameter + 2)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        theme = get_current_theme()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(theme.accent))
+        r = self._diameter / 2.0
+        painter.drawEllipse(QPointF(self.width() / 2.0, self.height() / 2.0), r, r)
+        painter.end()
+
+
 class NavItem(QPushButton):
-    """导航条目：图标 + 文本，选中态由 QSS :checked 处理。"""
+    """导航条目：图标 + 文本，选中态由 QSS :checked 处理，可选右上角/右侧徽标圆点。"""
 
     def __init__(self, text: str, glyph: str, parent: QWidget | None = None):
         super().__init__(text, parent)
         self._glyph = glyph
         self._text = text
+        self._collapsed = False
+        self._has_badge = False
+        self._badge_tooltip = ""
         self.setObjectName("NavItem")
         self.setCheckable(True)
         self.setFixedHeight(40)
@@ -48,16 +73,57 @@ class NavItem(QPushButton):
         color = theme.accent if self.isChecked() else theme.text2
         self.setIcon(glyph_icon(self._glyph, color, 16))
 
+    def _sync_tooltip(self) -> None:
+        if self._has_badge and self._badge_tooltip:
+            self.setToolTip(self._badge_tooltip)
+        else:
+            self.setToolTip(self._text if self._collapsed else "")
+
+    def set_badge(self, visible: bool, tooltip: str = "") -> None:
+        self._has_badge = bool(visible)
+        self._badge_tooltip = str(tooltip or "").strip()
+        self._sync_tooltip()
+        self.update()
+
+    def has_badge(self) -> bool:
+        return self._has_badge
+
     def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = bool(collapsed)
         self.setText("" if collapsed else self._text)
-        self.setToolTip(self._text if collapsed else "")
+        self._sync_tooltip()
         self.setAccessibleName(self._text)
         self.setProperty("collapsed", "true" if collapsed else "false")
         repolish(self)
+        self.update()
 
     def setChecked(self, checked: bool):  # noqa: N802 - Qt 命名
         super().setChecked(checked)
         self._apply_icon()
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self._has_badge:
+            return
+        theme = get_current_theme()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        ring_hex = theme.nav_checked if self.isChecked() else (getattr(theme, "nav_surface", "") or theme.nav)
+        ring_color = QColor(ring_hex)
+        if not ring_color.isValid():
+            ring_color = QColor(theme.nav)
+        painter.setPen(QPen(ring_color, 1.5))
+        painter.setBrush(QColor(theme.accent))
+        if self._collapsed:
+            cx = self.width() / 2.0 + 7.5
+            cy = self.height() / 2.0 - 6.5
+            radius = 3.5
+        else:
+            cx = float(self.width() - 18)
+            cy = self.height() / 2.0
+            radius = 3.5
+        painter.drawEllipse(QPointF(cx, cy), radius, radius)
+        painter.end()
 
 
 class NavigationView(QFrame):
@@ -87,7 +153,11 @@ class NavigationView(QFrame):
         pixmap = app_icon_pixmap(20)
         if not pixmap.isNull():
             self.app_icon_lbl.setPixmap(pixmap)
-        brand_lay.addWidget(self.app_icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        brand_lay.addWidget(
+            self.app_icon_lbl,
+            0,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        )
 
         self.app_title_lbl = QLabel("便捷解压", self.brand_row)
         self.app_title_lbl.setObjectName("AppTitle")
@@ -113,6 +183,25 @@ class NavigationView(QFrame):
 
         self.btn_settings = NavItem("设置", ICON_SETTINGS, self)
         root.addWidget(self.btn_settings)
+
+        # ---- 底部版本信息与新版本提示圆点 ----
+        self.version_row = QWidget(self)
+        version_lay = QHBoxLayout(self.version_row)
+        version_lay.setContentsMargins(16, 10, 12, 2)
+        version_lay.setSpacing(6)
+
+        self.version_lbl = QLabel(f"v{__version__}", self.version_row)
+        self.version_lbl.setObjectName("SavedStatus")
+        version_lay.addWidget(self.version_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.update_dot = _UpdateDot(7, self.version_row)
+        self.update_dot.setVisible(False)
+        version_lay.addWidget(self.update_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        version_lay.addStretch(1)
+        root.addWidget(self.version_row)
+
+        self._has_update = False
+        self._update_version = ""
 
         self._buttons = [self.btn_tasks, self.btn_passwords, self.btn_settings]
         self._group = QButtonGroup(self)
@@ -147,6 +236,26 @@ class NavigationView(QFrame):
     def current_index(self) -> int:
         return self._current
 
+    def set_update_badge(self, has_update: bool, version: str = "") -> None:
+        """点亮或熄灭新版本提示圆点（同步更新「设置」项徽标与底部版本号提示）。"""
+        self._has_update = bool(has_update)
+        self._update_version = str(version or "").strip()
+        if self._has_update:
+            ver_suffix = f" v{self._update_version.lstrip('vV')}" if self._update_version else ""
+            tip = f"发现新版本{ver_suffix}，前往「设置」检查更新"
+            self.btn_settings.set_badge(True, tooltip=tip)
+            self.version_row.setToolTip(tip)
+            self.update_dot.setVisible(True)
+        else:
+            self.btn_settings.set_badge(False, tooltip="")
+            self.version_row.setToolTip("")
+            self.update_dot.setVisible(False)
+        self.update_dot.update()
+        self.update()
+
+    def has_update_badge(self) -> bool:
+        return self._has_update
+
     def set_collapsed(self, collapsed: bool) -> None:
         if collapsed == self._collapsed:
             return
@@ -156,6 +265,7 @@ class NavigationView(QFrame):
         self.lbl_workspace.setVisible(not collapsed)
         # lbl_app（原“应用”分组标题）已停用，始终保持隐藏
         self.lbl_app.setVisible(False)
+        self.version_row.setVisible(not collapsed)
         self.brand_row.layout().setContentsMargins(
             14 if collapsed else 16, 8, 12 if not collapsed else 0, 14
         )
@@ -163,4 +273,13 @@ class NavigationView(QFrame):
             button.set_collapsed(collapsed)
         if collapsed:
             self.app_icon_lbl.setFixedSize(20, 20)
-            self.brand_row.layout().setAlignment(self.app_icon_lbl, Qt.AlignmentFlag.AlignHCenter)
+            self.brand_row.layout().setAlignment(
+                self.app_icon_lbl,
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+            )
+        else:
+            self.app_icon_lbl.setFixedSize(20, 20)
+            self.brand_row.layout().setAlignment(
+                self.app_icon_lbl,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            )

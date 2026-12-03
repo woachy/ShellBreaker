@@ -81,16 +81,16 @@ QPushButton#CaptionButton:pressed {
 }
 
 QPushButton#CaptionClose:hover {
-    background: #C42B1C;
+    background: @caption_close_hover;
 }
 
 QPushButton#CaptionClose:pressed {
-    background: #A92716;
+    background: @caption_close_pressed;
 }
 
 /* ============ 导航 ============ */
 QFrame#Nav {
-    background: @nav;
+    background: @nav_surface;
     border: none;
     border-right: 1px solid @divider;
 }
@@ -160,6 +160,10 @@ QLabel#RowTitle {
     font-size: 13px;
 }
 
+QLabel#RowTitle[muted="true"] {
+    color: @text3;
+}
+
 QLabel#RowDesc {
     font-size: 12px;
     color: @text2;
@@ -220,9 +224,9 @@ QLabel#MonoText {
 /* ============ 卡片 ============ */
 QFrame#Card,
 QFrame#GroupCard {
-    background: @card;
+    background: @card_surface;
     border: 1px solid @card_border;
-    border-radius: 4px;
+    border-radius: @card_radiuspx;
 }
 
 QFrame#RowDivider {
@@ -238,11 +242,12 @@ QFrame#StatusBar {
 
 /* ============ 拖放卡 ============ */
 QFrame#DropCard {
-    background: @card;
-    border: 1px solid @card_border;
-    border-radius: 4px;
+    background: @card_surface;
+    border: 1px dashed @card_border;
+    border-radius: @card_radiuspx;
 }
 
+QFrame#DropCard:hover,
 QFrame#DropCard[drag="true"] {
     background: @accent_tint;
     border: 1px dashed @accent;
@@ -395,6 +400,20 @@ QPushButton#SpinStep:pressed {
     background: @control_pressed;
 }
 
+QPushButton#ThemeSwatchCard {
+    background: transparent;
+    border: none;
+    min-height: 64px;
+    padding: 0px;
+}
+
+QPushButton#FilterPill {
+    background: transparent;
+    border: none;
+    min-height: 26px;
+    padding: 0px;
+}
+
 /* ============ 输入控件 ============ */
 QLineEdit,
 QComboBox,
@@ -434,6 +453,18 @@ QSpinBox:disabled {
 QLineEdit[error="true"],
 QComboBox[error="true"] {
     border-color: @danger;
+}
+
+QLineEdit[mono="true"] {
+    font-family: "Cascadia Mono", "Consolas", "Courier New", monospace;
+}
+
+QSpinBox {
+    padding-right: 24px;
+}
+
+QSpinBox:focus {
+    padding: 0px 23px 0px 7px;
 }
 
 QComboBox {

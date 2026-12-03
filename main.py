@@ -8,16 +8,24 @@ import logging
 import logging.handlers
 import traceback
 from pathlib import Path
+from typing import Optional
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QIcon
 
-# --------------- 确保 logs 目录存在 ---------------
+try:
+    from core.version import __version__
+except ImportError:
+    __version__ = "1.3.0"
+
+# --------------- 路径常量（无顶层磁盘/全局副作用） ---------------
 if getattr(sys, "frozen", False):
-    _BASE_DIR = Path(sys.executable).parent
+    APP_ROOT = Path(sys.executable).parent
 else:
-    _BASE_DIR = Path(__file__).resolve().parent
+    APP_ROOT = Path(__file__).resolve().parent
+
+_BASE_DIR = APP_ROOT
 
 # --------------- 资源目录解析 ---------------
 # PyInstaller 单文件模式（onefile）下，datas 会解包到临时目录 sys._MEIPASS；
@@ -25,10 +33,10 @@ else:
 if getattr(sys, "frozen", False):
     _ASSET_DIRS = [
         Path(getattr(sys, "_MEIPASS", "")) / "assets",
-        _BASE_DIR / "assets",
+        APP_ROOT / "assets",
     ]
 else:
-    _ASSET_DIRS = [_BASE_DIR / "assets"]
+    _ASSET_DIRS = [APP_ROOT / "assets"]
 
 
 def _find_asset(filename: str):
@@ -38,30 +46,14 @@ def _find_asset(filename: str):
             return p
     return None
 
-LOG_DIR = _BASE_DIR / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-# --------------- 全局 logging 配置 ---------------
+LOG_DIR = APP_ROOT / "logs"
 LOG_FILE = LOG_DIR / "app.log"
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 
-logging.basicConfig(
-    level=logging.DEBUG,
-    format=LOG_FORMAT,
-    datefmt=LOG_DATEFMT,
-    handlers=[
-        logging.handlers.RotatingFileHandler(
-            LOG_FILE,
-            maxBytes=5 * 1024 * 1024,
-            backupCount=3,
-            encoding="utf-8",
-        ),
-        logging.StreamHandler(sys.stdout),
-    ],
-)
-
 logger = logging.getLogger("ShellBreaker")
+_hooks_initialized = False
 
 
 # --------------- 全局防崩溃兜底 ---------------
@@ -84,33 +76,103 @@ def _global_exception_hook(exc_type, exc_value, exc_tb):
         print(f"[FATAL] 未捕获异常:\n{tb_text}", file=sys.stderr)
 
 
-sys.excepthook = _global_exception_hook
+def setup_logging_and_hooks() -> None:
+    """初始化日志目录、全局 logging 配置与未捕获异常兜底钩子（仅在主进程启动时调用）。"""
+    global _hooks_initialized
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if not _hooks_initialized:
+        handlers: list[logging.Handler] = [
+            logging.handlers.RotatingFileHandler(
+                LOG_FILE,
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            ),
+        ]
+        if sys.stdout is not None:
+            handlers.append(logging.StreamHandler(sys.stdout))
+
+        logging.basicConfig(
+            level=logging.DEBUG,
+            format=LOG_FORMAT,
+            datefmt=LOG_DATEFMT,
+            handlers=handlers,
+        )
+        _hooks_initialized = True
+    sys.excepthook = _global_exception_hook
+
+
+_CLI_VALUE_FLAGS = frozenset({"--wait-pids", "--target"})
 
 
 def extract_cli_paths(argv: list[str]) -> list[str]:
-    """从命令行参数提取有效路径列表（跳过 argv[0]、空白参数与以 '-' 开头的选项）。"""
+    """从命令行参数提取有效路径列表（跳过 argv[0]、空白参数、选项及带值内部更新选项的参数）。"""
     paths: list[str] = []
     seen: set[str] = set()
-    for raw in (argv[1:] if len(argv) > 1 else []):
-        text = str(raw or "").strip()
-        if not text or text.startswith("-"):
+    tokens = argv[1:] if len(argv) > 1 else []
+    i = 0
+    while i < len(tokens):
+        text = str(tokens[i] or "").strip()
+        if not text:
+            i += 1
+            continue
+        if text in _CLI_VALUE_FLAGS:
+            i += 2
+            continue
+        if text.startswith("-"):
+            i += 1
             continue
         if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
             text = text[1:-1].strip()
         if not text or text.startswith("-"):
+            i += 1
             continue
         normalized = os.path.abspath(os.path.expanduser(text))
         key = os.path.normcase(normalized)
         if key not in seen:
             seen.add(key)
             paths.append(normalized)
+        i += 1
     return paths
 
 
 # --------------- 启动入口 ---------------
-def main():
+def main(argv: Optional[list[str]] = None) -> int:
+    args = sys.argv if argv is None else list(argv)
+
+    # 1. 轻量级 --version 快路径：不初始化日志、不创建 QApplication
+    if "--version" in args[1:]:
+        if sys.stdout is not None:
+            print(__version__, flush=True)
+        return 0
+
+    # 2. 自更新替换自举模式：在初始化日志与单实例 IPC 之前执行
+    if "--apply-update" in args[1:]:
+        from core.updater import run_cli_apply_update
+        return int(run_cli_apply_update(args[1:]))
+
+    # 3. 更新后等待旧进程彻底退出与残留 *.exe.old 静默清理（必须在打开 app.log 和 IPC 管道前完成）
+    from core.updater import (
+        cleanup_stale_update_files,
+        parse_updater_startup_args,
+        wait_for_pids_exit,
+    )
+
+    wait_pids, cleanup_old, args = parse_updater_startup_args(args)
+    if wait_pids:
+        wait_for_pids_exit(wait_pids, timeout_sec=15.0)
+    cleanup_stale_update_files(retries=4 if cleanup_old else 1)
+
+    setup_logging_and_hooks()
+
+    frozen = bool(getattr(sys, "frozen", False))
+    pid = os.getpid()
+    ppid = os.getppid()
     logger.info("=" * 50)
-    logger.info("便捷解压 (ShellBreaker) 启动")
+    logger.info(
+        f"便捷解压 (ShellBreaker) v{__version__} 启动 "
+        f"(frozen={frozen}, pid={pid}, ppid={ppid})"
+    )
     logger.info(f"日志文件: {LOG_FILE}")
 
     # 启动自愈：还原异常中断遗留的伪装重命名文件
@@ -127,19 +189,21 @@ def main():
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
 
-    app = QApplication(sys.argv)
+    app = QApplication(args)
     app.setApplicationName("便捷解压")
+    app.setApplicationVersion(__version__)
 
     # ---------- 命令行参数解析与单实例 IPC 转发 ----------
-    cli_paths = extract_cli_paths(sys.argv)
+    cli_paths = extract_cli_paths(args)
     from core.system_integration import SingleInstanceBridge
 
     bridge = SingleInstanceBridge()
     if bridge.try_forward_to_existing(cli_paths):
         logger.info("已将请求转发至运行中的 ShellBreaker 实例，当前进程退出")
-        sys.exit(0)
+        return 0
     bridge.start_server()
     app.aboutToQuit.connect(bridge.stop_server)
+    app.setProperty("single_instance_bridge", bridge)
 
     # ---------- 加载全局主题与样式 (V2 Fluent) ----------
     from ui.theme.theme_manager import ensure_theme
@@ -155,6 +219,8 @@ def main():
     from ui.main_window import MainWindow
 
     window = MainWindow()
+    if hasattr(window, "set_single_instance_bridge"):
+        window.set_single_instance_bridge(bridge)
     bridge.paths_received.connect(window.enqueue_cli_paths)
     window.show()
 
@@ -162,8 +228,8 @@ def main():
         QTimer.singleShot(0, lambda: window.enqueue_cli_paths(cli_paths))
 
     logger.info("主窗口已显示")
-    sys.exit(app.exec())
+    return int(app.exec())
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

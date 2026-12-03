@@ -72,3 +72,33 @@ jobs:
       - name: Run test suite
         run: |
           pytest -v
+
+      - name: Install PyInstaller
+        run: |
+          pip install pyinstaller
+
+      - name: Build single-file executable
+        run: |
+          python -m PyInstaller --clean --noconfirm ShellBreaker.spec
+
+      - name: Verify packaged executable --version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path ".\dist\ShellBreaker.exe")) {
+            Write-Error "Packaged executable .\dist\ShellBreaker.exe not found."
+            exit 1
+          }
+          $expected = (python -c "from core.version import __version__; print(__version__)").Trim()
+          $actual = (& .\dist\ShellBreaker.exe --version | Out-String).Trim()
+          $exitCode = $LASTEXITCODE
+          Write-Host "Expected version: $expected"
+          Write-Host "Actual version:   $actual (exit=$exitCode)"
+          if ($exitCode -ne 0) {
+            Write-Error "ShellBreaker.exe --version exited with code $exitCode"
+            exit 1
+          }
+          if ($actual -ne $expected) {
+            Write-Error "Packaged exe --version mismatch: expected '$expected', got '$actual'"
+            exit 1
+          }
