@@ -27,5 +27,12 @@
   "theme": "light",
   "auto_check_update": true,
   "update_mirror_prefix": "",
-  "ignored_update_version": ""
+  "ignored_update_version": "",
+  "window_width": 1160,
+  "window_height": 760,
+  "window_maximized": false,
+  "nav_collapsed": false,
+  "auto_confirm_extract": true,
+  "custom_wallpaper_path": "",
+  "custom_wallpaper_mask_opacity": 72
 }

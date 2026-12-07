@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QSize, Qt, Signal
+import weakref
+
+from PySide6.QtCore import QEvent, QPointF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -19,13 +21,15 @@ from PySide6.QtWidgets import (
 
 from core.version import __version__
 from ui.theme.icons import (
+    ICON_HISTORY,
     ICON_KEY,
+    ICON_MENU,
     ICON_SETTINGS,
     ICON_TASK,
     app_icon_pixmap,
     glyph_icon,
 )
-from ui.theme.theme_manager import get_current_theme, repolish
+from ui.theme.theme_manager import get_current_theme, get_theme_notifier, repolish
 from ui.theme.tokens import NAV_COLLAPSED_WIDTH, NAV_WIDTH
 
 
@@ -66,6 +70,7 @@ class NavItem(QPushButton):
         self.setIconSize(QSize(16, 16))
         # 不参与 Tab 焦点链，避免出现焦点描边破坏选中态视觉
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.toggled.connect(lambda _checked=False: self._apply_icon())
         self._apply_icon()
 
     def _apply_icon(self) -> None:
@@ -130,6 +135,7 @@ class NavigationView(QFrame):
     """应用导航栏。"""
 
     page_changed = Signal(int)
+    toggle_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -165,13 +171,28 @@ class NavigationView(QFrame):
         brand_lay.addStretch(1)
         root.addWidget(self.brand_row)
 
+        # ---- 汉堡折叠按钮（品牌行正下方，与下方 NavItem 16px 图标水平对齐） ----
+        self.btn_toggle = QPushButton(self)
+        self.btn_toggle.setObjectName("NavToggleButton")
+        self.btn_toggle.setFixedHeight(36)
+        self.btn_toggle.setIconSize(QSize(16, 16))
+        self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_toggle.setAccessibleName("切换侧边栏")
+        self.btn_toggle.setProperty("collapsed", "false")
+        self.btn_toggle.setToolTip("收起侧边栏")
+        self.btn_toggle.clicked.connect(self.toggle_requested.emit)
+        root.addWidget(self.btn_toggle)
+
         # ---- 工作区 ----
         self.lbl_workspace = self._make_section("工作区")
         root.addWidget(self.lbl_workspace)
 
         self.btn_tasks = NavItem("解压任务", ICON_TASK, self)
+        self.btn_history = NavItem("历史记录", ICON_HISTORY, self)
         self.btn_passwords = NavItem("密码库", ICON_KEY, self)
         root.addWidget(self.btn_tasks)
+        root.addWidget(self.btn_history)
         root.addWidget(self.btn_passwords)
 
         root.addStretch(1)
@@ -203,7 +224,12 @@ class NavigationView(QFrame):
         self._has_update = False
         self._update_version = ""
 
-        self._buttons = [self.btn_tasks, self.btn_passwords, self.btn_settings]
+        self._buttons = [
+            self.btn_tasks,
+            self.btn_history,
+            self.btn_passwords,
+            self.btn_settings,
+        ]
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         for index, button in enumerate(self._buttons):
@@ -212,6 +238,43 @@ class NavigationView(QFrame):
 
         self._current = 0
         self.btn_tasks.setChecked(True)
+        self._apply_toggle_icon()
+
+        # 使用弱引用订阅主题变化，确保独立实例与主窗口中图标均实时同步且无循环引用
+        nav_ref = weakref.ref(self)
+
+        def _on_theme_changed(_mode: str) -> None:
+            inst = nav_ref()
+            if inst is None:
+                try:
+                    get_theme_notifier().theme_changed.disconnect(_on_theme_changed)
+                except (RuntimeError, TypeError):
+                    pass
+                return
+            try:
+                inst.refresh_icons()
+            except RuntimeError:
+                pass
+
+        self._theme_changed_cb = _on_theme_changed
+        get_theme_notifier().theme_changed.connect(self._theme_changed_cb)
+
+    def _apply_toggle_icon(self) -> None:
+        theme = get_current_theme()
+        self.btn_toggle.setIcon(glyph_icon(ICON_MENU, theme.text2, 16))
+
+    def refresh_icons(self) -> None:
+        """重绘汉堡折叠按钮与全部导航项图标（主题切换时调用）。"""
+        self._apply_toggle_icon()
+        for button in self._buttons:
+            button._apply_icon()
+            repolish(button)
+        repolish(self.btn_toggle)
+        self.update_dot.update()
+        self.update()
+
+    def is_collapsed(self) -> bool:
+        return self._collapsed
 
     # ---- 构建辅助 ----
     def _make_section(self, text: str) -> QLabel:
@@ -271,6 +334,10 @@ class NavigationView(QFrame):
         )
         for button in self._buttons:
             button.set_collapsed(collapsed)
+        self.btn_toggle.setToolTip("展开侧边栏" if collapsed else "收起侧边栏")
+        self.btn_toggle.setProperty("collapsed", "true" if collapsed else "false")
+        repolish(self.btn_toggle)
+        self.btn_toggle.update()
         if collapsed:
             self.app_icon_lbl.setFixedSize(20, 20)
             self.brand_row.layout().setAlignment(
@@ -283,3 +350,14 @@ class NavigationView(QFrame):
                 self.app_icon_lbl,
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             )
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.StyleChange:
+            self._apply_toggle_icon()
+            for button in self._buttons:
+                button._apply_icon()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self.refresh_icons()
+        super().showEvent(event)

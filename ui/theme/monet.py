@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import math
 import os
 import sys
@@ -27,6 +28,7 @@ from ui.theme.tokens import Tokens
 
 _SPI_GETDESKWALLPAPER = 0x0073
 _DEFAULT_HUES: tuple[float, float] = (205.0, 290.0)
+_CUSTOM_DEFAULT_HUES: tuple[float, float] = (218.0, 250.0)
 _HIST_BUCKETS = 36
 _MIN_SECONDARY_DIST_DEG = 30.0
 _MIN_SECONDARY_RATIO = 0.15
@@ -35,6 +37,8 @@ _STAT_TTL_SECONDS = 2.0
 # 缓存键 (path, mtime_ns, is_dark) -> Tokens，以及短时热缓存避免重复 Win32 SPI I/O
 _WALLPAPER_TOKENS_CACHE: dict[tuple[str, int, bool], Tokens] = {}
 _HOT_CACHE_KEY_BY_DARK: dict[bool, tuple[float, tuple[str, int, bool]]] = {}
+_CUSTOM_HUES_CACHE: dict[tuple[str, int], Optional[tuple[float, float]]] = {}
+_CUSTOM_TOKENS_CACHE: dict[tuple[str, int], Tokens] = {}
 
 
 # ==================== OKLCH 色彩空间数学 ====================
@@ -558,9 +562,95 @@ def _compute_cache_key(is_dark: bool) -> tuple[str, int, bool]:
 
 
 def invalidate_wallpaper_cache() -> None:
-    """清空壁纸莫奈令牌缓存，下次构建时强制重新采样桌面壁纸。"""
+    """清空壁纸莫奈令牌缓存，下次构建时强制重新采样桌面或自定义壁纸。"""
     _WALLPAPER_TOKENS_CACHE.clear()
     _HOT_CACHE_KEY_BY_DARK.clear()
+    _CUSTOM_HUES_CACHE.clear()
+    _CUSTOM_TOKENS_CACHE.clear()
+
+
+def _app_root_dir() -> Path:
+    """返回应用根目录（frozen 态为程序同级目录，源码态为仓库根目录）。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).resolve().parents[2]
+
+
+def resolve_custom_wallpaper_path(raw_path: Optional[str] = None) -> Optional[Path]:
+    """解析自定义壁纸路径（未配置或文件不存在返回 None）。
+
+    若 ``raw_path`` 为 ``None``，从 ``ConfigManager().get("custom_wallpaper_path", "")`` 读取；
+    相对路径相对于应用根目录解析（frozen 态为 ``Path(sys.executable).parent``，
+    源码态为 ``Path(__file__).resolve().parents[2]``）。
+    """
+    if raw_path is None:
+        try:
+            from data.config_manager import ConfigManager
+
+            raw_path = ConfigManager().get("custom_wallpaper_path", "")
+        except Exception:
+            raw_path = ""
+
+    text = str(raw_path or "").strip()
+    if not text:
+        return None
+
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        candidate = _app_root_dir() / candidate
+
+    try:
+        if not candidate.is_file():
+            return None
+    except OSError:
+        return None
+
+    try:
+        return candidate.resolve()
+    except OSError:
+        return candidate
+
+
+def build_custom_wallpaper_monet_tokens() -> Tokens:
+    """构建并缓存基于用户自定义壁纸的莫奈浅色主题令牌（强制锁定浅色模式）。
+
+    - 图片存在时调用 ``_extract_hues_from_image`` 提取 ``(h1, h2)`` 并按 ``(str(img_path), mtime_ns)`` 缓存；
+    - 未配置图片或读取失败时回退柔和浅色莫奈默认色相 ``(218.0, 250.0)``；
+    - ``card`` 与 ``window`` 保持 6 位不透明 ``#RRGGBB``，``card_surface`` (``#BC...``) 与
+      ``nav_surface`` (``#B0...``) 为 8 位 ``#AARRGGBB`` 柔和半透明雾面浅色。
+    """
+    img_path = resolve_custom_wallpaper_path()
+    cache_key: tuple[str, int] = ("__custom_default__", 0)
+
+    if img_path is not None:
+        try:
+            st = img_path.stat()
+            cache_key = (str(img_path), st.st_mtime_ns)
+        except OSError:
+            img_path = None
+
+    cached_tokens = _CUSTOM_TOKENS_CACHE.get(cache_key)
+    if cached_tokens is not None:
+        return cached_tokens
+
+    hues: Optional[tuple[float, float]] = None
+    if img_path is not None:
+        if cache_key in _CUSTOM_HUES_CACHE:
+            hues = _CUSTOM_HUES_CACHE[cache_key]
+        else:
+            hues = _extract_hues_from_image(img_path)
+            _CUSTOM_HUES_CACHE[cache_key] = hues
+
+    h1, h2 = hues if hues is not None else _CUSTOM_DEFAULT_HUES
+    base = _build_monet_tokens_from_hues(h1, h2, is_dark=False)
+    tokens = dataclasses.replace(
+        base,
+        name="monet_custom_wallpaper",
+        card_surface=_with_alpha(base.card, 0xBC),
+        nav_surface=_with_alpha(base.nav, 0xB0),
+    )
+    _CUSTOM_TOKENS_CACHE[cache_key] = tokens
+    return tokens
 
 
 def build_wallpaper_monet_tokens(prefer_dark: Optional[bool] = None) -> Tokens:

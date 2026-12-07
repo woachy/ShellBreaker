@@ -8,8 +8,8 @@ from __future__ import annotations
 import os
 import subprocess
 
-from PySide6.QtCore import QEvent, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent, QPen
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from ui.theme.fonts import display_font, text_font
 from ui.theme.icons import (
     ICON_CANCEL,
+    ICON_CHECK,
     ICON_DELETE,
     ICON_FOLDER,
     ICON_REFRESH,
@@ -254,11 +255,13 @@ class TasksPage(QWidget):
     COL_REMARK = 4
 
     filter_changed = Signal(str)
+    row_more_requested = Signal(int, QPoint)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("TasksPage")
         self._active_filter: str = "all"
+        self._hovered_more_row: int = -1
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -329,6 +332,15 @@ class TasksPage(QWidget):
         head_lay.addStretch(1)
 
         # ---- 批量控制按钮 ----
+        self.btn_confirm_start = QPushButton("确认开始", card_header)
+        self.btn_confirm_start.setObjectName("PrimaryButton")
+        self.btn_confirm_start.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_confirm_start.setFixedHeight(28)
+        self.btn_confirm_start.setIconSize(QSize(14, 14))
+        self.btn_confirm_start.setToolTip("开始解压全部「待开始」任务")
+        self.btn_confirm_start.setVisible(False)
+        head_lay.addWidget(self.btn_confirm_start, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.btn_retry_failed = QPushButton("重试失败", card_header)
         self.btn_retry_failed.setObjectName("Subtle")
         self.btn_retry_failed.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -375,6 +387,22 @@ class TasksPage(QWidget):
         # 拖放统一交给 MainWindow，避免表格吞掉 drop 事件造成重复提交
         self.table.setAcceptDrops(False)
         self.table.viewport().setAcceptDrops(False)
+        self.table.setMouseTracking(True)
+        self.table.viewport().setMouseTracking(True)
+
+        # ---- 行尾轻量悬停拓展按钮（不新增第 6 列，保持 5 列结构） ----
+        self.btn_row_more = QPushButton("⋯", self.table.viewport())
+        self.btn_row_more.setObjectName("RowMoreButton")
+        self.btn_row_more.setFixedSize(28, 24)
+        self.btn_row_more.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_row_more.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_row_more.setToolTip("单任务操作（切换引擎 / 修改输出目录）")
+        self.btn_row_more.setVisible(False)
+        self.btn_row_more.clicked.connect(self._on_row_more_clicked)
+        self.btn_row_more.installEventFilter(self)
+
+        self.table.verticalScrollBar().valueChanged.connect(self._hide_row_more_button)
+        self.table.horizontalScrollBar().valueChanged.connect(self._hide_row_more_button)
 
         header_view = self.table.horizontalHeader()
         header_view.setFixedHeight(TABLE_HEADER_HEIGHT)
@@ -427,6 +455,7 @@ class TasksPage(QWidget):
         empty_lay.addWidget(self.empty_desc)
         empty_lay.addStretch(1)
 
+        self.table.installEventFilter(self)
         self.table.viewport().installEventFilter(self)
         self.refresh_icons()
         self.update_empty_state()
@@ -471,12 +500,79 @@ class TasksPage(QWidget):
             self.table.setRowHidden(row, not matched)
             if matched:
                 visible_count += 1
+        if (
+            self._hovered_more_row < 0
+            or self._hovered_more_row >= self.table.rowCount()
+            or self.table.isRowHidden(self._hovered_more_row)
+        ):
+            self._hide_row_more_button()
         self.update_empty_state(visible_count=visible_count)
         return visible_count
+
+    def _refresh_confirm_icon(self) -> None:
+        theme = get_current_theme()
+        color = theme.accent_text if self.btn_confirm_start.isEnabled() else theme.text3
+        self.btn_confirm_start.setIcon(glyph_icon(ICON_CHECK, color, 14))
+
+    def update_confirm_start_state(self, pending_count: int, auto_confirm: bool) -> None:
+        """根据待开始任务数与自动解压开关更新右上角「确认开始」主按钮状态。"""
+        count = max(0, int(pending_count))
+        if count > 0:
+            self.btn_confirm_start.setText(f"确认开始 ({count})")
+            self.btn_confirm_start.setEnabled(True)
+            self.btn_confirm_start.setVisible(True)
+        elif not auto_confirm:
+            self.btn_confirm_start.setText("确认开始")
+            self.btn_confirm_start.setEnabled(False)
+            self.btn_confirm_start.setVisible(True)
+        else:
+            self.btn_confirm_start.setText("确认开始")
+            self.btn_confirm_start.setEnabled(False)
+            self.btn_confirm_start.setVisible(False)
+        self._refresh_confirm_icon()
+
+    def _hide_row_more_button(self, *_args) -> None:
+        self._hovered_more_row = -1
+        if hasattr(self, "btn_row_more"):
+            self.btn_row_more.setVisible(False)
+
+    def _position_row_more_button(self, row: int) -> None:
+        if row < 0 or row >= self.table.rowCount() or self.table.isRowHidden(row):
+            self._hide_row_more_button()
+            return
+        model = self.table.model()
+        if model is None:
+            self._hide_row_more_button()
+            return
+        remark_idx = model.index(row, self.COL_REMARK)
+        rect = self.table.visualRect(remark_idx)
+        vp = self.table.viewport()
+        vp_rect = vp.rect()
+        if not rect.isValid() or rect.height() <= 0 or rect.bottom() < 0 or rect.top() > vp_rect.bottom():
+            self._hide_row_more_button()
+            return
+        right_edge = min(rect.right(), vp_rect.right())
+        btn_w = self.btn_row_more.width()
+        btn_h = self.btn_row_more.height()
+        x = max(rect.left() + 4, right_edge - btn_w - 6)
+        y = rect.top() + (rect.height() - btn_h) // 2
+        self._hovered_more_row = row
+        self.btn_row_more.move(x, y)
+        self.btn_row_more.setVisible(True)
+        self.btn_row_more.raise_()
+
+    def _on_row_more_clicked(self) -> None:
+        row = self._hovered_more_row
+        if row < 0 or row >= self.table.rowCount() or self.table.isRowHidden(row):
+            self._hide_row_more_button()
+            return
+        global_bl = self.btn_row_more.mapToGlobal(QPoint(0, self.btn_row_more.height()))
+        self.row_more_requested.emit(row, global_bl)
 
     # ---- 图标与空状态 ----
     def refresh_icons(self) -> None:
         theme = get_current_theme()
+        self._refresh_confirm_icon()
         self.btn_retry_failed.setIcon(glyph_icon(ICON_REFRESH, theme.text2, 14))
         self.btn_abort_all.setIcon(glyph_icon(ICON_CANCEL, theme.danger, 14))
         self.btn_clean_finished.setIcon(glyph_icon(ICON_DELETE, theme.text2, 15))
@@ -493,11 +589,50 @@ class TasksPage(QWidget):
         self.empty_widget.setGeometry(self.table.viewport().rect())
 
     def eventFilter(self, obj, event):  # noqa: N802
-        if obj is self.table.viewport() and event.type() in (
-            QEvent.Type.Resize,
-            QEvent.Type.Show,
-        ):
-            self._resize_empty()
+        etype = event.type()
+        vp = self.table.viewport()
+        if obj is vp:
+            if etype in (QEvent.Type.Resize, QEvent.Type.Show):
+                self._resize_empty()
+                if self.btn_row_more.isVisible() and self._hovered_more_row >= 0:
+                    self._position_row_more_button(self._hovered_more_row)
+            elif etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+                pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                idx = self.table.indexAt(pos)
+                if idx.isValid() and not self.table.isRowHidden(idx.row()):
+                    self._position_row_more_button(idx.row())
+                else:
+                    self._hide_row_more_button()
+            elif etype in (QEvent.Type.Leave, QEvent.Type.HoverLeave):
+                local_cursor = vp.mapFromGlobal(QCursor.pos())
+                if not (
+                    self.btn_row_more.isVisible()
+                    and vp.rect().contains(local_cursor)
+                    and self.btn_row_more.geometry().contains(local_cursor)
+                ):
+                    self._hide_row_more_button()
+            elif etype == QEvent.Type.Wheel:
+                self._hide_row_more_button()
+        elif obj is self.table:
+            if etype in (QEvent.Type.Leave, QEvent.Type.HoverLeave):
+                local_cursor = vp.mapFromGlobal(QCursor.pos())
+                if not (
+                    self.btn_row_more.isVisible()
+                    and vp.rect().contains(local_cursor)
+                    and self.btn_row_more.geometry().contains(local_cursor)
+                ):
+                    self._hide_row_more_button()
+        elif obj is self.btn_row_more:
+            if etype in (QEvent.Type.Leave, QEvent.Type.HoverLeave):
+                local_cursor = vp.mapFromGlobal(QCursor.pos())
+                if vp.rect().contains(local_cursor):
+                    idx = self.table.indexAt(local_cursor)
+                    if idx.isValid() and not self.table.isRowHidden(idx.row()):
+                        self._position_row_more_button(idx.row())
+                    else:
+                        self._hide_row_more_button()
+                else:
+                    self._hide_row_more_button()
         return super().eventFilter(obj, event)
 
     def update_empty_state(self, visible_count: int | None = None) -> None:
@@ -507,11 +642,13 @@ class TasksPage(QWidget):
         if visible_count is None:
             visible_count = sum(1 for r in range(total) if not self.table.isRowHidden(r))
         if total == 0:
+            self._hide_row_more_button()
             self.empty_title.setText("还没有任务")
             self.empty_desc.setText("进度详情、解压引擎与输出目录将在此实时呈现")
             self.empty_widget.setVisible(True)
             self.empty_widget.raise_()
         elif visible_count == 0:
+            self._hide_row_more_button()
             self.empty_title.setText("当前筛选条件下无任务")
             self.empty_desc.setText("切换上方状态筛选可查看其他任务")
             self.empty_widget.setVisible(True)

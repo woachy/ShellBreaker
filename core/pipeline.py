@@ -44,8 +44,8 @@ from data.config_manager import ConfigManager
 logger = logging.getLogger("ShellBreaker.Pipeline")
 
 MAX_NEST_DEPTH = 50
-NESTED_ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".001"}
-BLIND_EXTRACT_EXTS = {".zip", ".rar", ".7z", ".001", ".tar", ".gz", ".bz2", ".xz"}
+NESTED_ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".lz4", ".zst", ".001"}
+BLIND_EXTRACT_EXTS = {".zip", ".rar", ".7z", ".001", ".tar", ".gz", ".bz2", ".xz", ".lz4", ".zst"}
 FAST_PRECHECK_MIN_SIZE_BYTES = 50 * 1024 * 1024
 FAST_PRECHECK_MIN_PASSWORDS = 3
 
@@ -71,6 +71,8 @@ class ExtractionPipeline:
         is_aborted: Optional[Callable[[str], bool]] = None,
         on_layer_progress: Optional[Callable[[str, int, int, str], None]] = None,
         wait_for_nested_confirm: Optional[Callable[[str, str, int], str]] = None,
+        output_dir_override: Optional[str] = None,
+        allow_protected: bool = False,
     ):
         self._engine = engine
         self._engine_name = engine_name
@@ -86,10 +88,14 @@ class ExtractionPipeline:
         self._is_aborted = is_aborted
         self._on_layer_progress = on_layer_progress
         self._wait_for_nested_confirm = wait_for_nested_confirm
+        cleaned_override = str(output_dir_override).strip() if output_dir_override is not None else ""
+        self._output_dir_override: Optional[str] = cleaned_override or None
+        self._allow_protected: bool = bool(allow_protected)
 
         self._counters_lock = threading.Lock()
         self._task_counters: dict[str, dict[str, int]] = {}
         self._task_contextual_pwds: dict[str, set[str]] = {}
+        self._task_last_errors: dict[str, ExtractionFailedError] = {}
 
     # ---------- 回调封装 ----------
 
@@ -409,6 +415,7 @@ class ExtractionPipeline:
         with self._counters_lock:
             self._task_counters[task_id] = {"total": 0, "cycle": 0}
             self._task_contextual_pwds[task_id] = set()
+            self._task_last_errors.pop(task_id, None)
 
         try:
             self._check_aborted(task_id)
@@ -421,14 +428,17 @@ class ExtractionPipeline:
             name = self._engine_name
             self._notify_status(task_id, src_name, "正在提取", name, "")
 
-            # Step 1: 沙箱（同盘隐藏沙箱动态路由）
+            # Step 1: 沙箱（同盘隐藏沙箱动态路由；支持单任务输出路径覆写）
             self._check_aborted(task_id)
-            output_mode = self._config.get("output_mode", "source_directory")
-            custom_output_path = str(self._config.get("custom_output_path", "") or "").strip()
-            if output_mode in ("custom", "custom_directory") and custom_output_path:
-                target_dir = Path(custom_output_path)
+            if self._output_dir_override:
+                target_dir = Path(self._output_dir_override)
             else:
-                target_dir = Path(src_path).parent
+                output_mode = self._config.get("output_mode", "source_directory")
+                custom_output_path = str(self._config.get("custom_output_path", "") or "").strip()
+                if output_mode in ("custom", "custom_directory") and custom_output_path:
+                    target_dir = Path(custom_output_path)
+                else:
+                    target_dir = Path(src_path).parent
             sandbox_dir = self._create_sandbox_for_task(task_id, src_path, target_dir)
 
             # Step 2: 加载密码库 + 上下文密码自动嗅探（队首最高优先级）
@@ -448,7 +458,10 @@ class ExtractionPipeline:
                 and not is_primary_part(src_p.name)
                 and not is_secondary_volume(src_p)
             )
-            actual_file = self._sandbox.prepare_file(src_path, sandbox_dir)
+            if self._allow_protected and self._supports_kwarg(self._sandbox.prepare_file, "allow_protected"):
+                actual_file = self._sandbox.prepare_file(src_path, sandbox_dir, allow_protected=True)
+            else:
+                actual_file = self._sandbox.prepare_file(src_path, sandbox_dir)
 
             # Step 4: 降维试错链
             self._check_aborted(task_id)
@@ -519,7 +532,10 @@ class ExtractionPipeline:
             fail_reason = f"Zip Bomb 防御: 深度超过 {MAX_NEST_DEPTH} 层"
             logger.warning(f"[{task_id}] {fail_reason}")
         except ExtractionFailedError as e:
-            fail_reason = "文件损坏/格式错误"
+            if "不支持 .lz4/.zst" in (e.stderr or ""):
+                fail_reason = e.stderr
+            else:
+                fail_reason = "文件损坏/格式错误"
             logger.error(f"[{task_id}] {fail_reason}: {e}")
         except SandboxError as e:
             fail_reason = f"沙箱操作失败: {e}"
@@ -531,6 +547,7 @@ class ExtractionPipeline:
             with self._counters_lock:
                 self._task_counters.pop(task_id, None)
                 self._task_contextual_pwds.pop(task_id, None)
+                self._task_last_errors.pop(task_id, None)
             self.cleanup_temp_files(cleanup_files)
             if sandbox_dir is not None and sandbox_dir.exists():
                 try:
@@ -662,6 +679,10 @@ class ExtractionPipeline:
                 except OSError as slice_err:
                     logger.warning(f"[{task_id}] 剥离图种偏移载荷失败 ({src.name}): {slice_err}")
 
+        with self._counters_lock:
+            last_err = self._task_last_errors.get(task_id)
+        if last_err is not None and "不支持 .lz4/.zst" in (last_err.stderr or ""):
+            raise last_err
         raise ExtractionFailedError(str(src), -1, "降维试错链全部失败（文件损坏）")
 
     def try_extract_chain(
@@ -718,8 +739,11 @@ class ExtractionPipeline:
             logger.info(f"[{task_id}] {label} 需要密码")
             had_password_issue = True
             self._clean_dest_dir(dest)
-        except ExtractionFailedError:
+        except ExtractionFailedError as e:
             # 非密码错误（文件损坏/非压缩包）直接上抛，绝不切换"验证密码"盲跑整本密码库
+            if "不支持 .lz4/.zst" in (e.stderr or ""):
+                with self._counters_lock:
+                    self._task_last_errors[task_id] = e
             raise
 
         # 2) 大包多密快速预检（先轻量验密再一次性解压，避免 N 次大文件磁盘写入）

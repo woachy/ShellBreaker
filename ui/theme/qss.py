@@ -43,6 +43,7 @@ QStackedWidget,
 QScrollArea,
 QScrollArea > QWidget > QWidget,
 QWidget#TasksPage,
+QWidget#HistoryPage,
 QWidget#PasswordsPage,
 QWidget#SettingsPage {
     background: transparent;
@@ -93,6 +94,40 @@ QFrame#Nav {
     background: @nav_surface;
     border: none;
     border-right: 1px solid @divider;
+}
+
+QPushButton#NavToggleButton {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    color: @text2;
+    font-size: 13px;
+    text-align: left;
+    padding-left: 16px;
+    padding-right: 8px;
+    min-height: 36px;
+    outline: none;
+}
+
+QPushButton#NavToggleButton:hover {
+    background: @nav_hover;
+    color: @text;
+}
+
+QPushButton#NavToggleButton:pressed {
+    background: @nav_checked;
+    color: @text;
+}
+
+QPushButton#NavToggleButton:focus {
+    outline: none;
+    border: none;
+}
+
+QPushButton#NavToggleButton[collapsed="true"] {
+    padding-left: 0px;
+    padding-right: 0px;
+    text-align: center;
 }
 
 QLabel#NavSection {
@@ -292,7 +327,8 @@ QPushButton:focus {
     border-color: @accent;
 }
 
-QPushButton#Primary:focus {
+QPushButton#Primary:focus,
+QPushButton#PrimaryButton:focus {
     border-color: @accent_text;
 }
 
@@ -308,27 +344,36 @@ QPushButton:disabled {
     border-color: @divider;
 }
 
-QPushButton#Primary {
+QPushButton#Primary,
+QPushButton#PrimaryButton {
     background: @accent;
     border: 1px solid @accent;
     color: @accent_text;
     font-weight: 600;
 }
 
-QPushButton#Primary:hover {
+QPushButton#Primary:hover,
+QPushButton#PrimaryButton:hover {
     background: @accent_hover;
     border-color: @accent_hover;
 }
 
-QPushButton#Primary:pressed {
+QPushButton#Primary:pressed,
+QPushButton#PrimaryButton:pressed {
     background: @accent_pressed;
     border-color: @accent_pressed;
 }
 
-QPushButton#Primary:disabled {
+QPushButton#Primary:disabled,
+QPushButton#PrimaryButton:disabled {
     background: @divider;
     border-color: @divider;
     color: @text3;
+}
+
+QPushButton#PrimaryButton {
+    min-height: 26px;
+    padding: 0px 12px;
 }
 
 QPushButton#Secondary {
@@ -371,6 +416,66 @@ QPushButton#DangerSubtle {
 
 QPushButton#DangerSubtle:hover {
     background: @danger_bg;
+}
+
+QPushButton#DangerSubtle:disabled {
+    background: transparent;
+    border-color: transparent;
+    color: @text3;
+}
+
+QPushButton#RowMoreButton {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: @text2;
+    font-size: 12px;
+    min-height: 22px;
+    padding: 0px 4px;
+}
+
+QPushButton#RowMoreButton:hover {
+    background: @control_hover;
+    border-color: @control_border;
+    color: @text;
+}
+
+QPushButton#RowMoreButton:pressed {
+    background: @control_pressed;
+    border-color: @control_border;
+    color: @text;
+}
+
+QPushButton#RowMoreButton:disabled {
+    background: transparent;
+    border-color: transparent;
+    color: @text3;
+}
+
+QPushButton#RowMoreButton:focus {
+    border-color: @accent;
+}
+
+QPushButton#RowMoreButton[danger="true"] {
+    color: @danger;
+}
+
+QPushButton#RowMoreButton[danger="true"]:hover {
+    background: @danger_bg;
+    border-color: @danger_bg;
+    color: @danger;
+}
+
+QPushButton#RowMoreButton[danger="true"]:pressed {
+    background: @danger_bg;
+    border-color: @danger;
+    color: @danger;
+}
+
+QPushButton#RowMoreButton[danger="true"]:disabled {
+    background: transparent;
+    border-color: transparent;
+    color: @text3;
 }
 
 QPushButton#IconButton {
@@ -514,6 +619,33 @@ QSpinBox::down-arrow {
     width: 0px;
     height: 0px;
     image: none;
+}
+
+/* ============ 滑块 ============ */
+QSlider::groove:horizontal {
+    background: @progress_track;
+    height: 4px;
+    border-radius: 2px;
+}
+
+QSlider::sub-page:horizontal {
+    background: @accent;
+    height: 4px;
+    border-radius: 2px;
+}
+
+QSlider::handle:horizontal {
+    background: @card;
+    border: 2px solid @accent;
+    width: 14px;
+    height: 14px;
+    margin: -6px 0px;
+    border-radius: 9px;
+}
+
+QSlider::handle:horizontal:hover {
+    border-color: @accent_hover;
+    background: @accent_tint;
 }
 
 /* ============ 表格 ============ */

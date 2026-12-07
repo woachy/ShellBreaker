@@ -19,6 +19,14 @@ _app = QApplication.instance() or QApplication(sys.argv)
 
 
 @pytest.fixture(autouse=True)
+def _isolate_history_path(tmp_path, monkeypatch):
+    """确保测试环境下 history.json 隔离至临时目录，绝不污染仓库真实 data/history.json。"""
+    import data.history_manager as history_mod
+
+    monkeypatch.setattr(history_mod, "HISTORY_PATH", tmp_path / "history.json")
+
+
+@pytest.fixture(autouse=True)
 def _collect_qt_garbage_on_gui_thread():
     yield
     gc.collect()

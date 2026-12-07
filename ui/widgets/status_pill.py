@@ -112,6 +112,8 @@ def status_palette(tokens: Tokens, status: str) -> tuple[str, str]:
         return tokens.warning, tokens.warning_bg
     if text.startswith("已跳过") or "跳过" in text:
         return tokens.warning, tokens.warning_bg
+    if text.startswith("待开始"):
+        return tokens.accent, tokens.accent_tint
     if text.startswith("正在提取") or text.startswith("验证密码") or "正在" in text:
         return tokens.accent, tokens.accent_tint
     return tokens.neutral, tokens.neutral_bg

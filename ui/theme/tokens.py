@@ -3,9 +3,9 @@
 单一事实来源：颜色 / 尺寸 / 字体。
 QSS 与自绘控件都从这里取值，禁止在页面里硬编码颜色。
 
-支持 6 套主题：
+支持 7 套主题：
 - classic: light / dark（原有字段值 100% 兼容旧测试）
-- monet: monet_waterlilies / monet_giverny / monet_twilight / monet_wallpaper
+- monet: monet_waterlilies / monet_giverny / monet_twilight / monet_wallpaper / monet_custom_wallpaper
 
 双轨表面约束（死守铁律 D.1 与 PySide6 颜色合法性）：
 - ``card`` 与 ``window`` 永远为 100% 不透明 6 位 ``#RRGGBB``（供原生弹窗与浮层使用）；
@@ -23,6 +23,7 @@ THEME_REGISTRY: list[tuple[str, str, str, tuple[str, str, str]]] = [
     ("monet_giverny", "莫奈·吉维尼花园", "鼠尾草暖米", ("#F4F3EC", "#4A7C62", "#E8C8B8")),
     ("monet_twilight", "莫奈·暮色鸢尾", "夜幕柔紫", ("#1C1D29", "#8EA4E8", "#4A3F6E")),
     ("monet_wallpaper", "莫奈·壁纸拾色", "随桌面壁纸生成", ("#EEF2F6", "#5A7D9A", "#D4C2D8")),
+    ("monet_custom_wallpaper", "自定义壁纸", "导入图片铺底 · 莫奈浅色拾色", ("#E5F4F9", "#017890", "#9EC0E2")),
 ]
 
 VALID_THEME_IDS: tuple[str, ...] = tuple(item[0] for item in THEME_REGISTRY)
@@ -404,4 +405,8 @@ def tokens_for(name: str) -> Tokens:
         from ui.theme.monet import build_wallpaper_monet_tokens
 
         return build_wallpaper_monet_tokens()
+    if key == "monet_custom_wallpaper":
+        from ui.theme.monet import build_custom_wallpaper_monet_tokens
+
+        return build_custom_wallpaper_monet_tokens()
     return V2_LIGHT

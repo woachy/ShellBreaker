@@ -207,7 +207,7 @@ class _FakeZipOnlyOffsetZeroEngine(BaseEngine):
 
 
 class TestPhase3ConfigAndDeleteModeCompat(_IsolatedConfigMixin, unittest.TestCase):
-    """验证 DEFAULT_CONFIG 22 键一致性、旧配置迁移以及 delete_source_mode 双向同步。"""
+    """验证 DEFAULT_CONFIG 29 键一致性、旧配置迁移以及 delete_source_mode 双向同步。"""
 
     def setUp(self):
         self._setup_isolated_env("sb_p3_cfg_")
@@ -216,7 +216,7 @@ class TestPhase3ConfigAndDeleteModeCompat(_IsolatedConfigMixin, unittest.TestCas
         self._teardown_isolated_env()
 
     def test_default_config_keys_match_example_json(self):
-        self.assertEqual(len(DEFAULT_CONFIG), 22)
+        self.assertEqual(len(DEFAULT_CONFIG), 29)
         self.assertNotIn("disguise_min_size_mb", DEFAULT_CONFIG)
         self.assertEqual(DEFAULT_CONFIG["min_file_size_mb"], 50)
 

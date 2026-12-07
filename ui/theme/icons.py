@@ -13,7 +13,9 @@ from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap
 
 # ---- 字形常量（\uE000 私有区，Segoe Fluent Icons 编码） ----
+ICON_MENU = "\uE700"          # 汉堡菜单（三条杠）
 ICON_TASK = "\uE7B8"          # 箱体 / 归档
+ICON_HISTORY = "\uE81C"       # 历史记录
 ICON_KEY = "\uE8D7"
 ICON_SETTINGS = "\uE713"
 ICON_INFO = "\uE946"

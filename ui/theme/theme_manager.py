@@ -1,4 +1,4 @@
-"""主题管理器：全局 QSS 安装、字体设置、6 套主题查询与运行时动态换肤。
+"""主题管理器：全局 QSS 安装、字体设置、7 套主题查询与运行时动态换肤。
 
 任何窗口（主窗口 / 两个兼容 wrapper）都必须自己调用 ensure_theme()，
 因为测试不会运行 main.py，不能依赖入口设置样式。
@@ -153,7 +153,7 @@ def ensure_theme(
 
 
 def set_theme(mode: str, app: Optional[QApplication] = None) -> str:
-    """运行时动态切换全局主题（支持全部 6 套内置主题），并广播 theme_changed 信号。
+    """运行时动态切换全局主题（支持全部 7 套内置主题），并广播 theme_changed 信号。
 
     Args:
         mode: 任意 VALID_THEME_IDS 或旧别名（未知值规范化为 'light'）。
@@ -179,15 +179,16 @@ def set_theme(mode: str, app: Optional[QApplication] = None) -> str:
 
 
 def refresh_dynamic_theme(app: Optional[QApplication] = None) -> None:
-    """失效壁纸拾色缓存；若当前为 'monet_wallpaper' 主题则重新生成令牌并刷新全局 QSS。"""
+    """失效壁纸拾色缓存；若当前为动态壁纸主题则重新生成令牌并刷新全局 QSS。"""
     global _CURRENT_THEME
     from ui.theme.monet import invalidate_wallpaper_cache
 
     invalidate_wallpaper_cache()
-    if _normalize_mode(_CURRENT_THEME) != "monet_wallpaper":
+    current_mode = _normalize_mode(_CURRENT_THEME)
+    if current_mode not in ("monet_wallpaper", "monet_custom_wallpaper"):
         return
 
-    tokens = tokens_for("monet_wallpaper")
+    tokens = tokens_for(current_mode)
     _CURRENT_THEME = tokens
 
     target_app = app if app is not None else QApplication.instance()
@@ -196,7 +197,7 @@ def refresh_dynamic_theme(app: Optional[QApplication] = None) -> None:
         target_app.setFont(_make_app_font())
         target_app.setProperty(_THEME_PROPERTY, tokens.name)
 
-    get_theme_notifier().theme_changed.emit("monet_wallpaper")
+    get_theme_notifier().theme_changed.emit(current_mode)
 
 
 class ThemeManager:

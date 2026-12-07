@@ -62,6 +62,11 @@ SEVENZIP_PATHS = [
     r"C:\7-Zip\7z.exe",
 ]
 
+SEVENZIP_ZSTD_PATHS = [
+    r"C:\Program Files\7-Zip-Zstandard\7z.exe",
+    r"C:\Program Files (x86)\7-Zip-Zstandard\7z.exe",
+]
+
 
 def resolve_bandizip_cli(path_or_dir: str | Path) -> Optional[str]:
     """
@@ -1442,6 +1447,8 @@ class SevenZipEngine(BaseEngine):
         ".bz2": "bzip2",
         ".xz": "xz",
         ".tar": "tar",
+        ".lz4": "lz4",
+        ".zst": "zstd",
     }
 
     _7Z_PASSWORD_KEYWORDS: tuple[str, ...] = (
@@ -1606,6 +1613,38 @@ class SevenZipEngine(BaseEngine):
         candidates.sort(key=lambda item: item[0])
         return candidates[0][1]
 
+    @staticmethod
+    def _is_lz4_or_zst(archive_path: Path) -> bool:
+        if archive_path.suffix.lower() in (".lz4", ".zst"):
+            return True
+        try:
+            from core.sandbox import detect_embedded_archive
+            emb_ext, emb_off = detect_embedded_archive(archive_path)
+            return emb_off == 0 and emb_ext in (".lz4", ".zst")
+        except Exception:
+            return False
+
+    def _resolve_exe_for_archive(self, archive_path: Path) -> tuple[str, bool]:
+        """
+        针对 .lz4/.zst 归档做内置 7-Zip 透明适配：
+        若当前 exe_path 指向内置 assets/bin/7z.exe (或 7za.exe) 且系统存在支持 LZ4/ZSTD 的扩展版，
+        则透明切换至该扩展可执行文件；否则返回 (self.exe_path, is_bundled_without_ext)。
+        """
+        if self._is_lz4_or_zst(archive_path) and _is_bundled_sevenzip_path(self.exe_path):
+            capable = _find_lz4_capable_sevenzip()
+            if capable:
+                logger.info(f"检测到 .lz4/.zst 归档，透明使用扩展 7-Zip 解码器: {capable}")
+                return capable, False
+            return self.exe_path, True
+        return self.exe_path, False
+
+    @staticmethod
+    def _raise_lz4_zst_unsupported(archive_str: str, returncode: int) -> None:
+        msg = "当前内置 7-Zip 不支持 .lz4/.zst，请切换 Bandizip 或安装 7-Zip-Zstandard"
+        err = ExtractionFailedError(archive_str, returncode, msg)
+        err.args = (f"解压失败 (exit={returncode}): {archive_str} | {msg}",)
+        raise err
+
     def _probe_archive_for_test(
         self,
         archive_path: Path,
@@ -1624,7 +1663,8 @@ class SevenZipEngine(BaseEngine):
             return cached
 
         archive_str = str(archive_path)
-        cmd = [self.exe_path, "l", "-slt", "-p", archive_str]
+        exe_to_use, using_bundled_lz4_zst = self._resolve_exe_for_archive(archive_path)
+        cmd = [exe_to_use, "l", "-slt", "-p", archive_str]
         result = self._run_command(cmd, timeout=min(timeout, 30), task_id=task_id)
 
         if result.returncode != 0:
@@ -1632,7 +1672,7 @@ class SevenZipEngine(BaseEngine):
             if not self._is_password_error(combined) and self._is_not_archive_error(combined):
                 type_flag = self._detect_polyglot_type_flag(archive_path)
                 if type_flag:
-                    retry_cmd = [self.exe_path, "l", "-slt", type_flag, "-p", archive_str]
+                    retry_cmd = [exe_to_use, "l", "-slt", type_flag, "-p", archive_str]
                     result = self._run_command(retry_cmd, timeout=min(timeout, 30), task_id=task_id)
 
         if result.returncode != 0:
@@ -1644,6 +1684,10 @@ class SevenZipEngine(BaseEngine):
                 probed = (None, True)
                 self._set_cached_probe(cache_key, probed)
                 return probed
+            except ExtractionFailedError:
+                if using_bundled_lz4_zst:
+                    self._raise_lz4_zst_unsupported(archive_str, result.returncode)
+                raise
 
         smallest = self._parse_slt_smallest_member(result.stdout)
         probed = (smallest, False)
@@ -1664,6 +1708,7 @@ class SevenZipEngine(BaseEngine):
         archive_str = str(archive_path)
         pw_provided = bool(password)
         pwd_flag = f"-p{password or ''}"
+        exe_to_use, _ = self._resolve_exe_for_archive(archive_path)
 
         smallest_member, header_encrypted = self._probe_archive_for_test(
             archive_path, timeout=timeout, task_id=task_id,
@@ -1682,7 +1727,7 @@ class SevenZipEngine(BaseEngine):
             return res
 
         if header_encrypted:
-            cmd = [self.exe_path, "l", "-slt", pwd_flag, "--", archive_str]
+            cmd = [exe_to_use, "l", "-slt", pwd_flag, "--", archive_str]
             result = _run_with_polyglot_retry(cmd, insert_idx=3)
             if result.returncode == 0:
                 return True
@@ -1692,7 +1737,7 @@ class SevenZipEngine(BaseEngine):
                 return False
             return False
 
-        base_cmd = [self.exe_path, "t", "-y", pwd_flag, "--", archive_str]
+        base_cmd = [exe_to_use, "t", "-y", pwd_flag, "--", archive_str]
         if smallest_member:
             targeted_cmd = base_cmd + [smallest_member]
             result = _run_with_polyglot_retry(targeted_cmd, insert_idx=3)
@@ -1745,10 +1790,11 @@ class SevenZipEngine(BaseEngine):
         dest_str = str(dest_path)
         os.makedirs(dest_str, exist_ok=True)
 
+        exe_to_use, using_bundled_lz4_zst = self._resolve_exe_for_archive(archive_path)
         pw_provided = bool(password)
         pwd_flag = f"-p{password}" if password else "-p"
         cmd = [
-            self.exe_path,
+            exe_to_use,
             "x",
             "-y",
             "-bsp1",
@@ -1774,7 +1820,7 @@ class SevenZipEngine(BaseEngine):
                 type_flag = self._detect_polyglot_type_flag(archive_path)
                 if type_flag:
                     retry_cmd = [
-                        self.exe_path,
+                        exe_to_use,
                         "x",
                         "-y",
                         "-bsp1",
@@ -1804,9 +1850,14 @@ class SevenZipEngine(BaseEngine):
                     archive_str,
                     (result.stderr or result.stdout or "")[:200],
                 )
+            elif using_bundled_lz4_zst and not self._is_password_error(combined):
+                self._raise_lz4_zst_unsupported(archive_str, result.returncode)
             else:
                 self._classify_7z_result(result, archive_str, pw_provided, password or "")
         elif result.returncode != 0:
+            combined = (result.stdout + "\n" + result.stderr).lower()
+            if using_bundled_lz4_zst and not self._is_password_error(combined):
+                self._raise_lz4_zst_unsupported(archive_str, result.returncode)
             self._classify_7z_result(result, archive_str, pw_provided, password or "")
 
         if on_progress is not None:
@@ -1881,11 +1932,7 @@ def _find_winrar_cli() -> Optional[str]:
     return None
 
 
-def _find_bundled_sevenzip() -> Optional[str]:
-    """
-    查找随应用内置的 7-Zip 二进制（兼容 PyInstaller frozen 与源码模式）：
-    优先查找同目录携带 7z.dll 的 7z.exe（全格式支持 RAR/RAR5/ISO/ZSTD），其次查找 7za.exe。
-    """
+def _get_bundled_sevenzip_dirs() -> list[Path]:
     candidate_dirs: list[Path] = []
     if getattr(sys, "frozen", False):
         meipass = getattr(sys, "_MEIPASS", None)
@@ -1894,6 +1941,87 @@ def _find_bundled_sevenzip() -> Optional[str]:
         candidate_dirs.append(Path(sys.executable).parent / "assets" / "bin")
     else:
         candidate_dirs.append(Path(__file__).resolve().parent.parent / "assets" / "bin")
+    return candidate_dirs
+
+
+def _is_bundled_sevenzip_path(exe_path: str | Path) -> bool:
+    """判断给定路径是否指向应用内置 assets/bin 下的 7z.exe / 7za.exe。"""
+    try:
+        resolved = Path(exe_path).resolve()
+    except OSError:
+        return False
+    if resolved.name.lower() not in ("7z.exe", "7za.exe"):
+        return False
+    for bin_dir in _get_bundled_sevenzip_dirs():
+        try:
+            if resolved.parent == bin_dir.resolve():
+                return True
+        except OSError:
+            continue
+    bundled = _find_bundled_sevenzip()
+    if bundled:
+        try:
+            if resolved == Path(bundled).resolve():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _has_lz4_or_zstd_codec(exe_path: str | Path) -> bool:
+    """检查 7z.exe 同目录是否存在 Codecs 子目录且内含 *lz4* / *zstd* 动态库。"""
+    codecs_dir = Path(exe_path).parent / "Codecs"
+    if not codecs_dir.is_dir():
+        return False
+    try:
+        for entry in codecs_dir.iterdir():
+            if entry.is_file() and entry.suffix.lower() == ".dll":
+                low = entry.name.lower()
+                if "lz4" in low or "zstd" in low:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _find_lz4_capable_sevenzip() -> Optional[str]:
+    """
+    查找支持 .lz4 / .zst 的 7-Zip 可执行文件：
+    1. 7-Zip-Zstandard 安装路径；
+    2. 系统 7-Zip 同目录存在 Codecs 目录且内含 *lz4* / *zstd* 动态库。
+    """
+    for p in SEVENZIP_ZSTD_PATHS:
+        if os.path.isfile(p):
+            logger.info(f"发现支持 LZ4/ZSTD 的 7-Zip-Zstandard 引擎: {p}")
+            return p
+
+    seen: set[str] = set()
+    candidates: list[str] = list(SEVENZIP_PATHS)
+    for cmd_name in ("7z", "7z.exe"):
+        found = shutil.which(cmd_name)
+        if found:
+            candidates.append(found)
+
+    for p in candidates:
+        if not p:
+            continue
+        norm = os.path.normcase(os.path.normpath(p))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if os.path.isfile(p) and _has_lz4_or_zstd_codec(p):
+            logger.info(f"发现带 LZ4/ZSTD Codecs 扩展的系统 7-Zip 引擎: {p}")
+            return p
+
+    return None
+
+
+def _find_bundled_sevenzip() -> Optional[str]:
+    """
+    查找随应用内置的 7-Zip 二进制（兼容 PyInstaller frozen 与源码模式）：
+    优先查找同目录携带 7z.dll 的 7z.exe（全格式支持 RAR/RAR5/ISO/ZSTD），其次查找 7za.exe。
+    """
+    candidate_dirs = _get_bundled_sevenzip_dirs()
 
     # 第一优先级：完整版 7z.exe + 7z.dll
     for bin_dir in candidate_dirs:
@@ -2007,6 +2135,62 @@ def discover_engine(config=None) -> tuple[Optional[EngineType], Optional[str]]:
 
     logger.warning("未找到任何解压引擎，请前往全局设置手动选择引擎路径")
     return None, None
+
+
+def list_available_engines(config=None) -> list[tuple[EngineType, str, str]]:
+    """
+    按 [Bandizip, WinRAR, 7-Zip] 顺序探测当前机器上真实可用的全部解压引擎：
+    - Bandizip：若 config 配了 bandizip_path 先经 resolve_bandizip_cli() 校验，无效则回退 _find_bandizip_cli()；
+    - WinRAR：若 config 配了有效 winrar_path 则用之，否则回退 _find_winrar_cli()；
+    - 7-Zip：若 config 配了有效 sevenzip_path 则用之，否则回退 _find_sevenzip_cli()。
+    返回 [(EngineType, exe_path, display_name), ...]。
+    """
+    if config is None:
+        from data.config_manager import ConfigManager
+        cfg = ConfigManager()
+    else:
+        cfg = config
+
+    bz_path = str(cfg.get("bandizip_path", "") or "").strip()
+    wr_path = str(cfg.get("winrar_path", "") or "").strip()
+    sz_path = str(cfg.get("sevenzip_path", "") or "").strip()
+
+    available: list[tuple[EngineType, str, str]] = []
+
+    # 1. Bandizip（严禁放过 GUI Bandizip.exe）
+    resolved_bz = resolve_bandizip_cli(bz_path) if bz_path else None
+    if not resolved_bz:
+        found_bz = _find_bandizip_cli()
+        resolved_bz = found_bz if (found_bz and os.path.isfile(found_bz)) else None
+    if resolved_bz and os.path.isfile(resolved_bz):
+        available.append((EngineType.BANDIZIP, resolved_bz, get_engine_display_name(EngineType.BANDIZIP)))
+
+    # 2. WinRAR
+    resolved_wr = wr_path if (wr_path and os.path.isfile(wr_path)) else _find_winrar_cli()
+    if resolved_wr and os.path.isfile(resolved_wr):
+        available.append((EngineType.WINRAR, resolved_wr, get_engine_display_name(EngineType.WINRAR)))
+
+    # 3. 7-Zip
+    resolved_sz = sz_path if (sz_path and os.path.isfile(sz_path)) else _find_sevenzip_cli()
+    if resolved_sz and os.path.isfile(resolved_sz):
+        available.append((EngineType.SEVENZIP, resolved_sz, get_engine_display_name(EngineType.SEVENZIP)))
+
+    return available
+
+
+def create_engine_by_type(
+    engine_type: EngineType,
+    config=None,
+) -> tuple[BaseEngine, str]:
+    """按指定 EngineType 构造真实可用引擎实例并返回 (engine, display_name)。"""
+    display_name = get_engine_display_name(engine_type)
+    for etype, exe_path, name in list_available_engines(config):
+        if etype == engine_type:
+            engine = create_engine(exe_path, etype)
+            if engine is None:
+                break
+            return engine, name
+    raise EngineNotFoundError(f"未找到可用的 {display_name} 引擎")
 
 
 def create_engine(exe_path: Optional[str], engine_type: Optional[EngineType]) -> Optional[BaseEngine]:

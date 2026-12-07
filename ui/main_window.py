@@ -19,7 +19,7 @@ from collections import deque
 from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QDropEvent,
     QFont,
     QGuiApplication,
+    QImage,
     QLinearGradient,
     QPainter,
     QPaintEvent,
@@ -54,16 +55,21 @@ from PySide6.QtWidgets import (
 )
 
 import core.sandbox as core_sandbox
+from core.engine import get_engine_display_name, list_available_engines
 from core.sandbox import PROTECTED_ENDPOINT_EXTS, SandboxManager, is_secondary_volume
 from core.system_integration import WatchFolderService
 from core.task_queue import TaskQueue
 from core.version import GITHUB_REPO, __version__
 from data.config_manager import ConfigManager
+from data.history_manager import HistoryManager
+from ui.pages.history_page import HistoryPage
 from ui.pages.passwords_page import PasswordsPage
 from ui.pages.settings_page import SettingsPage
 from ui.pages.tasks_page import TaskDetailDialog, TasksPage
 from ui.theme.icons import (
+    ICON_ADD,
     ICON_CANCEL,
+    ICON_CHECK,
     ICON_CLEAN,
     ICON_DELETE,
     ICON_FILE,
@@ -73,8 +79,15 @@ from ui.theme.icons import (
     app_icon,
     glyph_icon,
 )
-from ui.theme.theme_manager import ensure_theme, get_current_theme, get_theme_notifier, repolish
-from ui.theme.tokens import TITLE_BAR_HEIGHT
+from ui.theme.monet import resolve_custom_wallpaper_path
+from ui.theme.theme_manager import (
+    ThemeManager,
+    ensure_theme,
+    get_current_theme,
+    get_theme_notifier,
+    repolish,
+)
+from ui.theme.tokens import NAV_COLLAPSE_THRESHOLD, TITLE_BAR_HEIGHT
 from ui.widgets.content_dialog import ContentDialog, PasswordInputDialog
 from ui.widgets.drop_card import DropCard
 from ui.widgets.extraction_progress_bar import ExtractionProgressWidget
@@ -260,16 +273,20 @@ class NestedLimitConfirmDialog(ContentDialog):
 
 
 class Shell(QFrame):
-    """窗口外壳：离屏 QPixmap 缓存三段底色渐变 + 莫奈双光晕漫射画布（零日常绘制开销）。"""
+    """窗口外壳：离屏 QPixmap 缓存三段底色渐变 / 自定义壁纸 Cover + 莫奈双光晕漫射画布。"""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._bg_cache: QPixmap | None = None
         self._bg_cache_key: tuple | None = None
+        self._wp_src_cache_key: tuple[str, int] | None = None
+        self._wp_src_image: QImage | None = None
 
     def invalidate_background(self) -> None:
         self._bg_cache = None
         self._bg_cache_key = None
+        self._wp_src_cache_key = None
+        self._wp_src_image = None
         self.update()
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
@@ -277,47 +294,34 @@ class Shell(QFrame):
         self._bg_cache_key = None
         super().resizeEvent(event)
 
-    def _ensure_bg_cache(self) -> QPixmap | None:
-        w = self.width()
-        h = self.height()
-        if w <= 0 or h <= 0:
+    def _load_custom_wallpaper_image(self, wp_path: Path, mtime_ns: int) -> QImage | None:
+        key = (str(wp_path), mtime_ns)
+        if (
+            self._wp_src_cache_key == key
+            and self._wp_src_image is not None
+            and not self._wp_src_image.isNull()
+        ):
+            return self._wp_src_image
+        img = QImage(str(wp_path))
+        if img.isNull():
             return None
+        self._wp_src_cache_key = key
+        self._wp_src_image = img
+        return img
 
-        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
-        theme = get_current_theme()
-        bloom_primary = str(getattr(theme, "bloom_primary", "#00000000") or "#00000000")
-        bloom_secondary = str(getattr(theme, "bloom_secondary", "#00000000") or "#00000000")
-        key = (
-            w,
-            h,
-            round(dpr, 2),
-            theme.window_top,
-            theme.window,
-            theme.window_bottom,
-            bloom_primary,
-            bloom_secondary,
-        )
-        if self._bg_cache is not None and self._bg_cache_key == key:
-            return self._bg_cache
-
-        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
-        pm.setDevicePixelRatio(dpr)
-        pm.fill(Qt.GlobalColor.transparent)
-
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        full_rect = QRectF(0.0, 0.0, float(w), float(h))
-
-        # 1) 三段柔和纵向线性底色渐变
-        grad = QLinearGradient(0.0, 0.0, 0.0, float(h))
-        grad.setColorAt(0.0, QColor(theme.window_top))
-        grad.setColorAt(0.55, QColor(theme.window))
-        grad.setColorAt(1.0, QColor(theme.window_bottom))
-        p.fillRect(full_rect, grad)
-
-        # 2) 左上印象派主光晕（仅在主题 bloom_primary alpha > 0 时绘制）
+    @staticmethod
+    def _draw_monet_blooms(
+        p: QPainter,
+        w: int,
+        h: int,
+        full_rect: QRectF,
+        bloom_primary: str,
+        bloom_secondary: str,
+        alpha_scale: float = 1.0,
+    ) -> None:
         c1 = QColor(bloom_primary)
         if c1.isValid() and c1.alpha() > 0:
+            c1.setAlpha(max(0, min(255, int(round(c1.alpha() * alpha_scale)))))
             radius1 = max(w, h) * 0.62
             rg1 = QRadialGradient(QPointF(w * 0.16, h * 0.12), radius1)
             c1_mid = QColor(c1)
@@ -329,9 +333,9 @@ class Shell(QFrame):
             rg1.setColorAt(1.0, c1_end)
             p.fillRect(full_rect, rg1)
 
-        # 3) 右下冷暖伴色漫射光晕（仅在主题 bloom_secondary alpha > 0 时绘制）
         c2 = QColor(bloom_secondary)
         if c2.isValid() and c2.alpha() > 0:
+            c2.setAlpha(max(0, min(255, int(round(c2.alpha() * alpha_scale)))))
             radius2 = max(w, h) * 0.58
             rg2 = QRadialGradient(QPointF(w * 0.86, h * 0.88), radius2)
             c2_mid = QColor(c2)
@@ -342,6 +346,101 @@ class Shell(QFrame):
             rg2.setColorAt(0.5, c2_mid)
             rg2.setColorAt(1.0, c2_end)
             p.fillRect(full_rect, rg2)
+
+    def _ensure_bg_cache(self) -> QPixmap | None:
+        w = self.width()
+        h = self.height()
+        if w <= 0 or h <= 0:
+            return None
+
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        theme = get_current_theme()
+        mode = ThemeManager.current_mode()
+        bloom_primary = str(getattr(theme, "bloom_primary", "#00000000") or "#00000000")
+        bloom_secondary = str(getattr(theme, "bloom_secondary", "#00000000") or "#00000000")
+
+        wp_path: Path | None = None
+        wp_mtime_ns = 0
+        mask_opacity = 72
+        if mode == "monet_custom_wallpaper":
+            wp_path = resolve_custom_wallpaper_path()
+            if wp_path is not None:
+                try:
+                    wp_mtime_ns = wp_path.stat().st_mtime_ns
+                except OSError:
+                    wp_path = None
+            raw_mask = ConfigManager().get("custom_wallpaper_mask_opacity", 72)
+            try:
+                mask_opacity = max(30, min(92, int(72 if raw_mask is None else raw_mask)))
+            except (TypeError, ValueError):
+                mask_opacity = 72
+
+        if wp_path is not None:
+            key = (
+                w,
+                h,
+                round(dpr, 2),
+                mode,
+                str(wp_path),
+                wp_mtime_ns,
+                mask_opacity,
+                theme.window,
+                bloom_primary,
+                bloom_secondary,
+            )
+        else:
+            key = (
+                w,
+                h,
+                round(dpr, 2),
+                theme.window_top,
+                theme.window,
+                theme.window_bottom,
+                bloom_primary,
+                bloom_secondary,
+            )
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            return self._bg_cache
+
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        full_rect = QRectF(0.0, 0.0, float(w), float(h))
+
+        drawn_custom_wp = False
+        if wp_path is not None:
+            src_img = self._load_custom_wallpaper_image(wp_path, wp_mtime_ns)
+            if src_img is not None and not src_img.isNull() and src_img.width() > 0 and src_img.height() > 0:
+                img_w = float(src_img.width())
+                img_h = float(src_img.height())
+                scale = max(float(w) / img_w, float(h) / img_h)
+                draw_w = img_w * scale
+                draw_h = img_h * scale
+                draw_x = (float(w) - draw_w) * 0.5
+                draw_y = (float(h) - draw_h) * 0.5
+                p.fillRect(full_rect, QColor(theme.window))
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                p.drawImage(QRectF(draw_x, draw_y, draw_w, draw_h), src_img)
+
+                mask_color = QColor(theme.window)
+                mask_color.setAlpha(max(0, min(255, int(round(mask_opacity / 100.0 * 255)))))
+                p.fillRect(full_rect, mask_color)
+                self._draw_monet_blooms(p, w, h, full_rect, bloom_primary, bloom_secondary, alpha_scale=0.35)
+                drawn_custom_wp = True
+
+        if not drawn_custom_wp:
+            # 1) 三段柔和纵向线性底色渐变
+            grad = QLinearGradient(0.0, 0.0, 0.0, float(h))
+            grad.setColorAt(0.0, QColor(theme.window_top))
+            grad.setColorAt(0.55, QColor(theme.window))
+            grad.setColorAt(1.0, QColor(theme.window_bottom))
+            p.fillRect(full_rect, grad)
+
+            # 2) 左上印象派主光晕 & 右下冷暖伴色漫射光晕
+            self._draw_monet_blooms(p, w, h, full_rect, bloom_primary, bloom_secondary, alpha_scale=1.0)
 
         p.end()
         self._bg_cache = pm
@@ -369,12 +468,41 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("便捷解压")
         self.setWindowIcon(app_icon())
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
-        self.resize(1160, 760)
         self.setMinimumSize(900, 600)
         self.setAcceptDrops(True)  # 全局窗口拖拽入口（唯一负责接收 dropEvent，防重复提交）
 
         # ---- 核心层 ----
         self._config = ConfigManager()
+        raw_w = self._config.get("window_width", 1160)
+        raw_h = self._config.get("window_height", 760)
+        try:
+            cfg_w = int(1160 if raw_w is None else raw_w)
+        except (TypeError, ValueError):
+            cfg_w = 1160
+        try:
+            cfg_h = int(760 if raw_h is None else raw_h)
+        except (TypeError, ValueError):
+            cfg_h = 760
+
+        screen = QGuiApplication.primaryScreen()
+        if screen is None and hasattr(self, "screen"):
+            screen = self.screen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if avail.width() >= 900:
+                cfg_w = min(cfg_w, avail.width())
+            if avail.height() >= 600:
+                cfg_h = min(cfg_h, avail.height())
+        init_w = max(900, cfg_w)
+        init_h = max(600, cfg_h)
+        self.resize(init_w, init_h)
+        self._last_normal_size = QSize(init_w, init_h)
+        self._restore_maximized_on_show = bool(self._config.get("window_maximized", False))
+        self._user_nav_collapsed = bool(self._config.get("nav_collapsed", False))
+        self._was_narrow_window = init_w < NAV_COLLAPSE_THRESHOLD
+
+        self.history_manager = HistoryManager()
+        self._history_recorded_tasks: set[str] = set()
         self._task_queue = TaskQueue()
         self._sandbox_mgr = SandboxManager()
 
@@ -407,7 +535,8 @@ class MainWindow(QMainWindow):
         shell_lay.setSpacing(0)
 
         self.nav = NavigationView(self.shell)
-        self.nav.set_collapsed(self.width() < 1008)
+        self.nav.set_collapsed(True if self._was_narrow_window else self._user_nav_collapsed)
+        self.nav.toggle_requested.connect(self._on_nav_toggle_requested)
         shell_lay.addWidget(self.nav)
 
         right = QWidget(self.shell)
@@ -434,6 +563,14 @@ class MainWindow(QMainWindow):
         self.tasks_page = TasksPage(self)
         self.stack.addWidget(self.tasks_page)
 
+        self.history_page = HistoryPage(self)
+        self.history_page.reextract_requested.connect(self._on_history_reextract_requested)
+        self.history_page.delete_requested.connect(self._on_history_delete_requested)
+        self.history_page.clear_all_requested.connect(self._on_history_clear_all_requested)
+        self.history_page.open_dir_requested.connect(self._on_history_open_dir_requested)
+        self.history_page.open_source_requested.connect(self._on_history_open_source_requested)
+        self.stack.addWidget(self.history_page)
+
         self.passwords_page = PasswordsPage(self)
         self.stack.addWidget(self.passwords_page)
 
@@ -455,9 +592,11 @@ class MainWindow(QMainWindow):
         # 绑定任务页操作事件
         self.tasks_page.drop_card.btn_select_files.clicked.connect(self._on_select_files_clicked)
         self.tasks_page.drop_card.btn_select_dir.clicked.connect(self._on_select_dir_clicked)
+        self.tasks_page.btn_confirm_start.clicked.connect(self._on_confirm_start_clicked)
         self.tasks_page.btn_retry_failed.clicked.connect(self._on_retry_failed_clicked)
         self.tasks_page.btn_abort_all.clicked.connect(self._on_abort_all_clicked)
         self.tasks_page.btn_clean_finished.clicked.connect(self._on_clean_finished_clicked)
+        self.tasks_page.row_more_requested.connect(self._on_row_more_requested)
         self._table.customContextMenuRequested.connect(self._on_table_context_menu)
         self._table.cellDoubleClicked.connect(self._on_cell_double_clicked)
 
@@ -516,6 +655,7 @@ class MainWindow(QMainWindow):
         # 启动调度器与监听服务
         self._task_queue.start()
         self._sync_watch_folder()
+        self._refresh_history_page()
         self._update_statistics()
 
         # 启动延迟静默更新检查（严禁在 pytest / offscreen 无头测试环境偷发公网请求）
@@ -542,11 +682,28 @@ class MainWindow(QMainWindow):
 
     # ---------- 窗口绘制与自适应 ----------
 
+    def _on_nav_toggle_requested(self) -> None:
+        """点击侧边栏汉堡折叠按钮：立即切换并持久化用户偏好（窄窗下同样生效）。"""
+        new_collapsed = not self.nav.is_collapsed()
+        self.nav.set_collapsed(new_collapsed)
+        self._user_nav_collapsed = new_collapsed
+        self._config.set("nav_collapsed", new_collapsed)
+        self._config.save()
+
     def resizeEvent(self, event: QResizeEvent):
-        """响应式布局：宽 < 1008px 时折叠导航为 48px 图标栏。"""
+        """响应式布局：仅在跨越 1008px 阈值时自动收起或恢复用户侧边栏偏好。"""
         super().resizeEvent(event)
-        if hasattr(self, "nav"):
-            self.nav.set_collapsed(self.width() < 1008)
+        w = self.width()
+        if not (self.isMaximized() or self.isMinimized() or self.isFullScreen()):
+            self._last_normal_size = QSize(w, self.height())
+        if hasattr(self, "nav") and not self.isMinimized():
+            is_narrow = w < NAV_COLLAPSE_THRESHOLD
+            if is_narrow != self._was_narrow_window:
+                self._was_narrow_window = is_narrow
+                if is_narrow:
+                    self.nav.set_collapsed(True)
+                else:
+                    self.nav.set_collapsed(self._user_nav_collapsed)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -565,6 +722,19 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 logger.warning(f"关闭窗口刷新设置失败: {e}")
             self.settings_page.close()
+        try:
+            win_state = self.windowState()
+            is_max = bool(self.isMaximized() or (win_state & Qt.WindowState.WindowMaximized))
+            is_min = bool(self.isMinimized() or (win_state & Qt.WindowState.WindowMinimized))
+            is_full = bool(self.isFullScreen() or (win_state & Qt.WindowState.WindowFullScreen))
+            norm_size = self._last_normal_size if (is_max or is_min or is_full) else self.size()
+            self._config.set("window_width", max(900, int(norm_size.width())))
+            self._config.set("window_height", max(600, int(norm_size.height())))
+            self._config.set("window_maximized", is_max)
+            self._config.set("nav_collapsed", bool(getattr(self, "_user_nav_collapsed", False)))
+            self._config.save()
+        except Exception as e:
+            logger.warning(f"保存窗口几何状态失败: {e}")
         if hasattr(self, "watch_service"):
             self.watch_service.stop()
             try:
@@ -584,6 +754,9 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_native_frame_ready", False):
             self._native_frame_ready = True
             self._apply_native_frame()
+        if getattr(self, "_restore_maximized_on_show", False):
+            self._restore_maximized_on_show = False
+            self.showMaximized()
 
     def _apply_dwm_dark_mode(self, is_dark: bool) -> None:
         """同步 Windows DWM 标题栏深色/浅色沉浸模式属性（仅真实 Windows 平台插件生效）。"""
@@ -656,7 +829,14 @@ class MainWindow(QMainWindow):
                 pw.update()
             repolish(self.tasks_page)
 
-        # 5. 刷新密码页图标与表格
+        # 5. 刷新历史记录页图标与表格
+        if hasattr(self, "history_page"):
+            self.history_page.refresh_icons()
+            self.history_page.table.viewport().update()
+            self.history_page.table.horizontalHeader().viewport().update()
+            repolish(self.history_page)
+
+        # 6. 刷新密码页图标与表格
         if hasattr(self, "passwords_page"):
             self.passwords_page._refresh_icons()
             self.passwords_page._table.viewport().update()
@@ -818,15 +998,117 @@ class MainWindow(QMainWindow):
     # ---------- 导航 ----------
 
     def _on_nav_page_changed(self, index: int):
-        """响应左侧导航切换。"""
-        if index == 1:
+        """响应左侧导航切换（使用动态索引并在离开设置页时即时落盘）。"""
+        tasks_idx = self.stack.indexOf(self.tasks_page)
+        history_idx = self.stack.indexOf(self.history_page)
+        pwd_idx = self.stack.indexOf(self.passwords_page)
+        settings_idx = self.stack.indexOf(self.settings_page)
+
+        if self.stack.currentIndex() == settings_idx and index != settings_idx:
+            self.settings_page.flush()
+
+        if index == history_idx:
+            self._refresh_history_page()
+            self.stack.setCurrentIndex(history_idx)
+        elif index == pwd_idx:
             self.passwords_page.refresh_table()
-            self.stack.setCurrentIndex(1)
-        elif index == 2:
+            self.stack.setCurrentIndex(pwd_idx)
+        elif index == settings_idx:
             self.settings_page.reload_from_config()
-            self.stack.setCurrentIndex(2)
+            self.stack.setCurrentIndex(settings_idx)
         else:
-            self.stack.setCurrentIndex(0)
+            self.stack.setCurrentIndex(tasks_idx)
+
+    # ---------- 历史记录页面联动 ----------
+
+    def _refresh_history_page(self) -> None:
+        if hasattr(self, "history_page") and hasattr(self, "history_manager"):
+            self.history_page.set_records(self.history_manager.get_records())
+
+    def _open_path_in_explorer(
+        self,
+        target_path: str,
+        *,
+        missing_title: str = "提示",
+        missing_prefix: str = "路径不存在或已被移动",
+    ) -> None:
+        norm = os.path.normpath(str(target_path or "").strip())
+        if not norm or not os.path.exists(norm):
+            QMessageBox.information(self, missing_title, f"{missing_prefix}:\n{norm}")
+            return
+        try:
+            if os.path.isdir(norm):
+                os.startfile(norm)
+            else:
+                subprocess.Popen(["explorer", f"/select,{norm}"])
+            logger.info(f"已在资源管理器中定位打开: {norm}")
+        except Exception as e:
+            logger.error(f"无法在资源管理器中定位路径 ({norm}): {e}")
+            QMessageBox.warning(self, "打开失败", f"无法打开路径:\n{norm}\n错误: {e}")
+
+    def _on_history_delete_requested(self, record_id: str) -> None:
+        if self.history_manager.remove_record(record_id):
+            self._refresh_history_page()
+
+    def _execute_clear_all_history(self) -> None:
+        """直接清空全部历史记录并刷新历史页面（供确认后及测试调用）。"""
+        self.history_manager.clear_all()
+        self._refresh_history_page()
+
+    def _on_history_clear_all_requested(self) -> None:
+        dlg = ContentDialog(
+            title="清空历史记录",
+            message="确定要清空全部历史解压记录吗？此操作不可撤销。",
+            parent=self,
+            confirm_text="全部清空",
+            cancel_text="取消",
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._execute_clear_all_history()
+        finally:
+            dlg.deleteLater()
+
+    def _on_history_open_dir_requested(self, dest_path: str, src_path: str) -> None:
+        dest = str(dest_path or "").strip()
+        src = str(src_path or "").strip()
+        target = dest or src
+        if not target:
+            QMessageBox.information(self, "提示", "该记录未保存输出目录或源文件路径。")
+            return
+        missing_prefix = (
+            "输出目录或文件不存在（可能已被移动或删除）"
+            if dest
+            else "源文件不存在（可能已被移动或移至回收站）"
+        )
+        self._open_path_in_explorer(target, missing_prefix=missing_prefix)
+
+    def _on_history_open_source_requested(self, src_path: str) -> None:
+        src = str(src_path or "").strip()
+        if not src:
+            QMessageBox.information(self, "提示", "该记录未保存源文件路径。")
+            return
+        self._open_path_in_explorer(
+            src, missing_prefix="源文件不存在（可能已被移动或移至回收站）"
+        )
+
+    def _on_history_reextract_requested(self, src_path: str) -> None:
+        raw = str(src_path or "").strip()
+        norm = os.path.normpath(raw) if raw else ""
+        if not norm or not os.path.exists(norm):
+            QMessageBox.information(
+                self,
+                "提示",
+                f"源文件不存在（可能已被移动或移至回收站）:\n{norm or raw}",
+            )
+            return
+        tasks_idx = self.stack.indexOf(self.tasks_page)
+        self.nav.set_current_index(tasks_idx)
+        self.stack.setCurrentIndex(tasks_idx)
+        is_protected = os.path.splitext(norm)[1].lower() in PROTECTED_ENDPOINT_EXTS
+        self._enqueue_single_path(
+            norm, silent=False, force_auto_start=True, allow_protected=is_protected
+        )
 
     # ---------- 全局拖拽支持（唯一 drop target，绝不双重触发） ----------
 
@@ -903,23 +1185,30 @@ class MainWindow(QMainWindow):
         """拖拽入口安检：严格分流文件与文件夹（铁律一）。"""
         self._enqueue_single_path(clean_path, silent=False)
 
-    def _enqueue_single_path(self, clean_path: str, silent: bool = False) -> bool:
+    def _enqueue_single_path(
+        self,
+        clean_path: str,
+        silent: bool = False,
+        force_auto_start: bool = False,
+        allow_protected: bool = False,
+    ) -> bool:
         """统一路径入队安检（供拖拽、监听文件夹、命令行与单实例 IPC 复用）。"""
+        defer = False if force_auto_start else (not bool(self._config.get("auto_confirm_extract", True)))
         if os.path.isfile(clean_path):
             task_id = str(uuid.uuid4())[:8]
             filename = os.path.basename(clean_path)
             self._task_data[task_id] = {
                 "src_path": clean_path,
                 "filename": filename,
-                "status": "排队中",
+                "status": "待开始" if defer else "排队中",
                 "engine": "",
                 "dest_path": "",
-                "remark": "",
+                "remark": "等待确认开始" if defer else "",
             }
 
             # 受保护终点程序检查 (.apk, .exe, .msi)
             ext = os.path.splitext(clean_path)[1].lower()
-            if ext in PROTECTED_ENDPOINT_EXTS:
+            if ext in PROTECTED_ENDPOINT_EXTS and not allow_protected:
                 self._add_task_row(task_id, filename, force_scroll=True)
                 row = self._task_rows[task_id]
                 self._set_cell(row, TasksPage.COL_STATUS, "已跳过")
@@ -945,12 +1234,23 @@ class MainWindow(QMainWindow):
                 return True
 
             self._add_task_row(task_id, filename, force_scroll=True)
-            self._set_cell(self._task_rows[task_id], TasksPage.COL_STATUS, "排队中")
-            self._task_queue.submit_existing(task_id, clean_path)
+            row = self._task_rows[task_id]
+            if defer:
+                self._set_cell(row, TasksPage.COL_STATUS, "待开始")
+                self._set_cell(row, TasksPage.COL_REMARK, "等待确认开始")
+                self._ensure_progress_widget(task_id, row).update_state(0, 0, "等待确认开始")
+            else:
+                self._set_cell(row, TasksPage.COL_STATUS, "排队中")
+            if allow_protected:
+                self._task_queue.submit_existing(
+                    task_id, clean_path, defer_start=defer, allow_protected=True
+                )
+            else:
+                self._task_queue.submit_existing(task_id, clean_path, defer_start=defer)
             self._update_statistics()
             return True
         elif os.path.isdir(clean_path):
-            self._handle_directory_drop(clean_path)
+            self._handle_directory_drop(clean_path, force_auto_start=force_auto_start)
             return True
         else:
             if not silent:
@@ -984,15 +1284,15 @@ class MainWindow(QMainWindow):
             logger.warning(f"启动监听文件夹服务失败: {target_dir}")
 
     def _on_watch_file_ready(self, file_path: str) -> None:
-        """响应 WatchFolderService 检测到稳定新压缩包，静默加入解压队列。"""
+        """响应 WatchFolderService 检测到稳定新压缩包，静默直接加入解压队列。"""
         if not file_path or not os.path.isfile(file_path):
             return
         clean_path = os.path.abspath(file_path)
         logger.info(f"监听文件夹静默入队: {clean_path}")
-        self._enqueue_single_path(clean_path, silent=True)
+        self._enqueue_single_path(clean_path, silent=True, force_auto_start=True)
 
     def enqueue_cli_paths(self, paths: list[str]) -> int:
-        """接收命令行或单实例 IPC 转发的路径：激活窗口、切至任务页并全部入队。"""
+        """接收命令行或单实例 IPC 转发的路径：激活窗口、切至任务页并全部直通入队。"""
         if self.isMinimized():
             self.showNormal()
         self.show()
@@ -1018,12 +1318,13 @@ class MainWindow(QMainWindow):
         if not valid_paths:
             return 0
 
-        self.nav.set_current_index(0)
-        self.stack.setCurrentIndex(0)
+        tasks_idx = self.stack.indexOf(self.tasks_page)
+        self.nav.set_current_index(tasks_idx)
+        self.stack.setCurrentIndex(tasks_idx)
 
         accepted = 0
         for path in valid_paths:
-            if self._enqueue_single_path(path, silent=True):
+            if self._enqueue_single_path(path, silent=True, force_auto_start=True):
                 accepted += 1
 
         if accepted == 1:
@@ -1034,11 +1335,12 @@ class MainWindow(QMainWindow):
         logger.info(f"CLI/IPC 入队完成，共接收 {accepted} 个有效路径")
         return accepted
 
-    def _handle_directory_drop(self, dir_path: str):
+    def _handle_directory_drop(self, dir_path: str, *, force_auto_start: bool = False):
         """将文件夹转交递归扫描器。"""
-        logger.info(f"启动文件夹递归扫描: {dir_path}")
+        defer = False if force_auto_start else (not bool(self._config.get("auto_confirm_extract", True)))
+        logger.info(f"启动文件夹递归扫描 (defer_start={defer}): {dir_path}")
         self.tasks_page.drop_card.set_received_hint(f"🔍 正在扫描文件夹: {dir_path}")
-        self._task_queue.scan_directory(dir_path)
+        self._task_queue.scan_directory(dir_path, defer_start=defer)
         self.tasks_page.drop_card.reset_hint()
         self._update_statistics()
 
@@ -1115,8 +1417,10 @@ class MainWindow(QMainWindow):
                     "remark": remark,
                 }
 
-        # 更新元数据记录
+        # 更新元数据记录（先记录变更前状态，防止未执行的「待开始」任务在中止/退出时污染历史记录）
+        prev_status = ""
         if task_id in self._task_data:
+            prev_status = self._task_data[task_id].get("status", "")
             if not self._task_data[task_id].get("src_path") and hasattr(self._task_queue, "get_task_src_path"):
                 fallback_src = self._task_queue.get_task_src_path(task_id)
                 if fallback_src:
@@ -1140,6 +1444,33 @@ class MainWindow(QMainWindow):
         if _is_terminal_status(status):
             self._ensure_progress_widget(task_id, row).set_terminal_state(status)
             self._dismiss_modal_for_task(task_id)
+            was_never_started = (prev_status == "待开始") or (remark == "待开始任务已中止")
+            if (
+                "跳过" not in status
+                and not was_never_started
+                and task_id not in self._history_recorded_tasks
+                and (status == "成功" or status.startswith("失败") or status == "已中止")
+            ):
+                self._history_recorded_tasks.add(task_id)
+                info = self._task_data.get(task_id, {})
+                src_path = info.get("src_path") or self._resolve_task_src_path(task_id)
+                dest_path = info.get("dest_path") or (remark if status == "成功" else "")
+                eff_filename = filename or info.get("filename") or (
+                    os.path.basename(src_path) if src_path else ""
+                )
+                eff_engine = engine or info.get("engine", "")
+                pw_widget = self._progress_widgets.get(task_id)
+                layers = pw_widget.completed_count if pw_widget is not None else 0
+                self.history_manager.add_record(
+                    filename=eff_filename,
+                    src_path=src_path,
+                    dest_path=dest_path,
+                    engine=eff_engine,
+                    status=status,
+                    remark=remark,
+                    layers=layers,
+                )
+                self._refresh_history_page()
         elif status == "待确认继续":
             widget = self._ensure_progress_widget(task_id, row)
             widget.stop_animation()
@@ -1293,23 +1624,69 @@ class MainWindow(QMainWindow):
         if not target_path:
             return
 
-        target_path = os.path.normpath(target_path)
-        if not os.path.exists(target_path):
-            QMessageBox.information(self, "提示", f"目标路径不存在或已被移动:\n{target_path}")
-            return
+        self._open_path_in_explorer(target_path, missing_prefix="目标路径不存在或已被移动")
 
-        try:
-            if os.path.isdir(target_path):
-                os.startfile(target_path)
-            else:
-                subprocess.Popen(["explorer", f"/select,{target_path}"])
-            logger.info(f"已在资源管理器中定位打开: {target_path}")
-        except Exception as e:
-            logger.error(f"无法在资源管理器中定位路径 ({target_path}): {e}")
-            QMessageBox.warning(self, "打开失败", f"无法打开路径:\n{target_path}\n错误: {e}")
+    def _on_confirm_start_clicked(self) -> None:
+        """点击主页右上角「确认开始」主按钮，批量启动全部待开始任务。"""
+        if hasattr(self._task_queue, "confirm_pending_tasks"):
+            started = self._task_queue.confirm_pending_tasks()
+            logger.info(f"用户点击「确认开始」，已启动 {started} 个待开始任务")
+        self._update_statistics()
+
+    def _on_row_more_requested(self, row: int, global_pos: QPoint) -> None:
+        """点击行尾 ⋯ 悬停按钮，弹出单行任务菜单。"""
+        if row < 0 or row >= self._table.rowCount() or self._table.isRowHidden(row):
+            return
+        self._show_task_row_menu(row, global_pos)
+
+    def _include_skipped_task_as_pending(self, row: int, task_id: str) -> bool:
+        """将已跳过任务（非副卷）原地翻转为「待开始」入队，绕过体积与白名单预检。"""
+        src_path = self._resolve_task_src_path(task_id)
+        if not src_path or not os.path.exists(src_path):
+            return False
+
+        filename = os.path.basename(src_path)
+        new_task_id = str(uuid.uuid4())[:8]
+        if task_id:
+            self._removed_task_ids.add(task_id)
+        self._task_rows.pop(task_id, None)
+        self._task_data.pop(task_id, None)
+        self._progress_widgets.pop(task_id, None)
+
+        self._task_rows[new_task_id] = row
+        self._task_data[new_task_id] = {
+            "src_path": src_path,
+            "filename": filename,
+            "status": "待开始",
+            "engine": "",
+            "dest_path": "",
+            "remark": "等待确认开始",
+        }
+
+        for col in range(self._table.columnCount()):
+            item = self._table.item(row, col)
+            if item:
+                item.setData(Qt.ItemDataRole.UserRole, new_task_id)
+
+        widget = self._ensure_progress_widget(new_task_id, row)
+        widget.update_state(0, 0, "等待确认开始")
+
+        self._set_cell(row, TasksPage.COL_STATUS, "待开始")
+        self._set_cell(row, TasksPage.COL_ENGINE, "")
+        self._set_cell(row, TasksPage.COL_REMARK, "等待确认开始")
+        is_protected = os.path.splitext(src_path)[1].lower() in PROTECTED_ENDPOINT_EXTS
+        if is_protected:
+            self._task_queue.submit_existing(
+                new_task_id, src_path, defer_start=True, allow_protected=True
+            )
+        else:
+            self._task_queue.submit_existing(new_task_id, src_path, defer_start=True)
+        self._update_statistics()
+        logger.info(f"已将跳过任务纳入待解压 [old={task_id}, new={new_task_id}]: {src_path}")
+        return True
 
     def _on_table_context_menu(self, pos: QPoint):
-        """表格右键快捷菜单（单选保留完整单行动作，多选提供批量中止/重试/移除）。"""
+        """表格右键快捷菜单（单选复用 _show_task_row_menu，多选支持批量确认/纳入/中止/重试/移除）。"""
         row = self._table.rowAt(pos.y())
         if row < 0 or row >= self._table.rowCount():
             return
@@ -1323,72 +1700,115 @@ class MainWindow(QMainWindow):
         if row not in selected_rows:
             selected_rows = [row]
 
-        theme = get_current_theme()
-
-        # ---- 多选批量右键菜单 ----
-        if len(selected_rows) > 1:
-            in_progress_ids: list[str] = []
-            retryable_pairs: list[tuple[int, str]] = []
-            removable_pairs: list[tuple[int, str]] = []
-            for r in selected_rows:
-                it0 = self._table.item(r, TasksPage.COL_FILENAME)
-                if not it0:
-                    continue
-                tid = it0.data(Qt.ItemDataRole.UserRole)
-                st = self._get_cell_text(r, TasksPage.COL_STATUS)
-                src = self._resolve_task_src_path(tid)
-                if (not _is_terminal_status(st)) and (
-                    st in ("正在提取", "验证密码", "排队中", "待确认继续") or "正在" in st
-                ):
-                    if tid:
-                        in_progress_ids.append(tid)
-                if (
-                    st.startswith("失败")
-                    or "失败" in st
-                    or "缺失分卷" in st
-                    or "跳过" in st
-                    or "中止" in st
-                ) and bool(src) and os.path.exists(src):
-                    retryable_pairs.append((r, tid))
-                if _is_terminal_status(st):
-                    removable_pairs.append((r, tid))
-
-            menu = QMenu(self)
-            act_batch_abort = menu.addAction(
-                glyph_icon(ICON_CANCEL, theme.danger, 16),
-                f"批量中止解压 ({len(in_progress_ids)})",
-            )
-            act_batch_abort.setEnabled(bool(in_progress_ids))
-
-            act_batch_retry = menu.addAction(
-                glyph_icon(ICON_REFRESH, theme.text2, 16),
-                f"批量重新解压 ({len(retryable_pairs)})",
-            )
-            act_batch_retry.setEnabled(bool(retryable_pairs))
-
-            menu.addSeparator()
-
-            act_batch_remove = menu.addAction(
-                glyph_icon(ICON_CLEAN, theme.danger, 16),
-                f"批量从列表中移除 ({len(removable_pairs)})",
-            )
-            act_batch_remove.setEnabled(bool(removable_pairs))
-
-            chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
-            if not chosen:
-                return
-            if chosen == act_batch_abort:
-                for tid in in_progress_ids:
-                    self._abort_task(tid)
-            elif chosen == act_batch_retry:
-                for r, tid in retryable_pairs:
-                    self._retry_task(r, tid, silent_missing=True)
-            elif chosen == act_batch_remove:
-                for r, tid in sorted(removable_pairs, key=lambda pair: pair[0], reverse=True):
-                    self._remove_task_row(r, tid)
+        global_pos = self._table.viewport().mapToGlobal(pos)
+        if len(selected_rows) <= 1:
+            self._show_task_row_menu(row, global_pos)
             return
 
-        # ---- 单行右键菜单（完整保留原有菜单文案与兼容行为） ----
+        theme = get_current_theme()
+        pending_pairs: list[tuple[int, str]] = []
+        includable_pairs: list[tuple[int, str]] = []
+        in_progress_ids: list[str] = []
+        retryable_pairs: list[tuple[int, str]] = []
+        removable_pairs: list[tuple[int, str]] = []
+
+        for r in selected_rows:
+            it0 = self._table.item(r, TasksPage.COL_FILENAME)
+            if not it0:
+                continue
+            tid = it0.data(Qt.ItemDataRole.UserRole)
+            st = self._get_cell_text(r, TasksPage.COL_STATUS)
+            rm = self._get_cell_text(r, TasksPage.COL_REMARK)
+            src = self._resolve_task_src_path(tid)
+            src_exists = bool(src) and os.path.exists(src)
+
+            if st == "待开始":
+                if tid:
+                    pending_pairs.append((r, tid))
+                    removable_pairs.append((r, tid))
+                continue
+
+            is_skipped = ("跳过" in st) and not ("失败" in st or "缺失分卷" in st)
+            is_sec_vol = is_skipped and ("非首卷分卷" in st or "非首卷分卷" in rm)
+            if is_skipped and (not is_sec_vol) and src_exists:
+                includable_pairs.append((r, tid))
+
+            if (not _is_terminal_status(st)) and (
+                st in ("正在提取", "验证密码", "排队中", "待确认继续") or "正在" in st
+            ):
+                if tid:
+                    in_progress_ids.append(tid)
+            if (
+                st.startswith("失败")
+                or "失败" in st
+                or "缺失分卷" in st
+                or "跳过" in st
+                or "中止" in st
+            ) and src_exists:
+                retryable_pairs.append((r, tid))
+            if _is_terminal_status(st):
+                removable_pairs.append((r, tid))
+
+        menu = QMenu(self)
+        act_batch_confirm = None
+        if pending_pairs:
+            act_batch_confirm = menu.addAction(
+                glyph_icon(ICON_CHECK, theme.accent, 16),
+                f"批量确认开始 ({len(pending_pairs)})",
+            )
+        act_batch_include = None
+        if includable_pairs:
+            act_batch_include = menu.addAction(
+                glyph_icon(ICON_ADD, theme.accent, 16),
+                f"批量纳入待解压 ({len(includable_pairs)})",
+            )
+        if act_batch_confirm is not None or act_batch_include is not None:
+            menu.addSeparator()
+
+        act_batch_abort = menu.addAction(
+            glyph_icon(ICON_CANCEL, theme.danger, 16),
+            f"批量中止解压 ({len(in_progress_ids)})",
+        )
+        act_batch_abort.setEnabled(bool(in_progress_ids))
+
+        act_batch_retry = menu.addAction(
+            glyph_icon(ICON_REFRESH, theme.text2, 16),
+            f"批量重新解压 ({len(retryable_pairs)})",
+        )
+        act_batch_retry.setEnabled(bool(retryable_pairs))
+
+        menu.addSeparator()
+
+        act_batch_remove = menu.addAction(
+            glyph_icon(ICON_CLEAN, theme.danger, 16),
+            f"批量从列表中移除 ({len(removable_pairs)})",
+        )
+        act_batch_remove.setEnabled(bool(removable_pairs))
+
+        chosen = menu.exec(global_pos)
+        if not chosen:
+            return
+        if act_batch_confirm is not None and chosen == act_batch_confirm:
+            if hasattr(self._task_queue, "confirm_pending_tasks"):
+                self._task_queue.confirm_pending_tasks([tid for _r, tid in pending_pairs])
+            self._update_statistics()
+        elif act_batch_include is not None and chosen == act_batch_include:
+            for r, tid in includable_pairs:
+                self._include_skipped_task_as_pending(r, tid)
+        elif chosen == act_batch_abort:
+            for tid in in_progress_ids:
+                self._abort_task(tid)
+        elif chosen == act_batch_retry:
+            for r, tid in retryable_pairs:
+                self._retry_task(r, tid, silent_missing=True)
+        elif chosen == act_batch_remove:
+            for r, tid in sorted(removable_pairs, key=lambda pair: pair[0], reverse=True):
+                self._remove_task_row(r, tid)
+
+    def _show_task_row_menu(self, row: int, global_pos: QPoint) -> None:
+        """单行任务操作菜单（表格右键与行尾 ⋯ 悬停按钮共用）。"""
+        if row < 0 or row >= self._table.rowCount():
+            return
         item_0 = self._table.item(row, TasksPage.COL_FILENAME)
         if not item_0:
             return
@@ -1396,26 +1816,17 @@ class MainWindow(QMainWindow):
         info = self._task_data.get(task_id, {})
         status = self._get_cell_text(row, TasksPage.COL_STATUS)
         remark = self._get_cell_text(row, TasksPage.COL_REMARK)
+        current_engine_text = self._get_cell_text(row, TasksPage.COL_ENGINE)
         target_path = info.get("dest_path") or (remark if status.startswith("成功") else "")
         src_path = self._resolve_task_src_path(task_id)
 
-        menu = QMenu(self)
-
-        # 1. 打开所在目录
-        act_open = menu.addAction(glyph_icon(ICON_FOLDER, theme.text2, 16), "打开所在目录")
-        has_valid_target = bool(target_path and os.path.exists(os.path.normpath(target_path)))
-        has_valid_src = bool(src_path and os.path.exists(os.path.normpath(src_path)))
-        act_open.setEnabled(has_valid_target or has_valid_src)
-
-        # 2. 打开源路径
-        act_open_source = menu.addAction(glyph_icon(ICON_FOLDER, theme.text2, 16), "打开源路径")
-        act_open_source.setEnabled(has_valid_src)
-
-        # 3. 复制输出路径
-        act_copy = menu.addAction(glyph_icon(ICON_FILE, theme.text2, 16), "复制输出路径")
-        copy_candidate = target_path or (remark if status.startswith("成功") else "") or src_path
-        act_copy.setEnabled(bool(copy_candidate))
-
+        is_pending = status == "待开始"
+        is_terminal = _is_terminal_status(status)
+        is_in_progress = (not is_terminal) and (not is_pending) and (
+            status in ("正在提取", "验证密码", "排队中", "待确认继续") or "正在" in status
+        )
+        is_skipped = ("跳过" in status) and not ("失败" in status or "缺失分卷" in status)
+        is_secondary_vol = is_skipped and ("非首卷分卷" in status or "非首卷分卷" in remark)
         is_detail_row = (
             status.startswith("失败")
             or "失败" in status
@@ -1424,61 +1835,129 @@ class MainWindow(QMainWindow):
             or "跳过" in status
             or "中止" in status
         )
+
+        has_valid_target = bool(target_path and os.path.exists(os.path.normpath(target_path)))
+        has_valid_src = bool(src_path and os.path.exists(os.path.normpath(src_path)))
+
+        ov_eng = None
+        ov_out = None
+        if hasattr(self._task_queue, "get_task_overrides") and task_id:
+            try:
+                ov_eng, ov_out = self._task_queue.get_task_overrides(task_id)
+            except Exception:
+                ov_eng, ov_out = None, None
+
+        theme = get_current_theme()
+        menu = QMenu(self)
+
+        act_confirm_one = None
+        if is_pending:
+            act_confirm_one = menu.addAction(
+                glyph_icon(ICON_CHECK, theme.accent, 16), "确认开始此任务"
+            )
+            menu.addSeparator()
+
+        # 1. 打开所在目录
+        act_open = menu.addAction(glyph_icon(ICON_FOLDER, theme.text2, 16), "打开所在目录")
+        act_open.setEnabled((not is_pending) and (has_valid_target or has_valid_src))
+
+        # 2. 打开源路径
+        act_open_source = menu.addAction(glyph_icon(ICON_FOLDER, theme.text2, 16), "打开源路径")
+        act_open_source.setEnabled(has_valid_src)
+
+        # 3. 复制输出路径
+        act_copy = menu.addAction(glyph_icon(ICON_FILE, theme.text2, 16), "复制输出路径")
+        copy_candidate = target_path or (remark if status.startswith("成功") else "") or src_path
+        act_copy.setEnabled((not is_pending) and bool(copy_candidate))
+
         act_detail = None
         if is_detail_row:
             act_detail = menu.addAction(glyph_icon(ICON_INFO, theme.text2, 16), "查看任务详情")
+
+        act_include_pending = None
+        if is_skipped and (not is_secondary_vol) and has_valid_src:
+            act_include_pending = menu.addAction(
+                glyph_icon(ICON_ADD, theme.accent, 16), "纳入待解压"
+            )
+
+        menu.addSeparator()
+
+        # 单任务覆写区：切换引擎解压 / 单独修改输出目录
+        can_override_single = has_valid_src and (is_pending or (is_terminal and not is_secondary_vol))
+        engine_submenu = QMenu("切换引擎解压", menu)
+        engine_submenu.setIcon(glyph_icon(ICON_REFRESH, theme.text2, 16))
+        avail_engines = list_available_engines(self._config)
+        if avail_engines:
+            for etype, _exe_path, display_name in avail_engines:
+                is_cur = (ov_eng == etype) or (
+                    ov_eng is None and bool(current_engine_text) and display_name == current_engine_text
+                )
+                label = f"{display_name}（当前）" if is_cur else display_name
+                eng_act = engine_submenu.addAction(label)
+                eng_act.setCheckable(True)
+                eng_act.setChecked(is_cur)
+                eng_act.setData(("switch_engine", etype))
+        else:
+            empty_eng_act = engine_submenu.addAction("未检测到可用引擎")
+            empty_eng_act.setEnabled(False)
+        engine_submenu.setEnabled(can_override_single and bool(avail_engines))
+        engine_submenu.menuAction().setEnabled(can_override_single and bool(avail_engines))
+        menu.addMenu(engine_submenu)
+
+        act_override_out = menu.addAction(
+            glyph_icon(ICON_FOLDER, theme.text2, 16), "单独修改输出目录..."
+        )
+        act_override_out.setEnabled(can_override_single)
+
+        act_reset_out = None
+        if is_pending and ov_out:
+            act_reset_out = menu.addAction(
+                glyph_icon(ICON_REFRESH, theme.text2, 16), "恢复默认输出目录"
+            )
 
         menu.addSeparator()
 
         # 4. 中止解压
         act_abort = menu.addAction(glyph_icon(ICON_CLEAN, theme.danger, 16), "中止解压")
-        is_in_progress = (not _is_terminal_status(status)) and (
-            status in ("正在提取", "验证密码", "排队中", "待确认继续") or "正在" in status
-        )
         act_abort.setEnabled(is_in_progress)
 
-        # 5. 重新解压
+        # 5. 重新解压（兼容既有测试：仅失败/跳过/中止行启用，"成功" 与 "待开始" 保持禁用）
         act_retry = menu.addAction(glyph_icon(ICON_REFRESH, theme.text2, 16), "重新解压")
-        can_retry = (
-            status.startswith("失败")
-            or "失败" in status
-            or "缺失分卷" in status
-            or "跳过" in status
-            or "中止" in status
-        ) and bool(src_path) and os.path.exists(src_path)
+        can_retry = (not is_pending) and is_detail_row and has_valid_src
         act_retry.setEnabled(can_retry)
 
-        # 6. 从列表中移除（非终态任务置灰禁用，防止运行中误删造成幽灵行/静默删源）
+        # 6. 从列表中移除（终态或待开始可用，运行中禁用）
         act_remove = menu.addAction(glyph_icon(ICON_CLEAN, theme.danger, 16), "从列表中移除")
-        act_remove.setEnabled(_is_terminal_status(status))
+        act_remove.setEnabled(is_terminal or is_pending)
 
-        selected_action = menu.exec(self._table.viewport().mapToGlobal(pos))
+        selected_action = menu.exec(global_pos)
         if not selected_action:
             return
 
-        if selected_action == act_open:
+        action_data = selected_action.data()
+        if isinstance(action_data, tuple) and len(action_data) == 2 and action_data[0] == "switch_engine":
+            chosen_etype = action_data[1]
+            if is_pending:
+                self._task_queue.set_task_overrides(task_id, engine_override=chosen_etype)
+                self._update_statistics()
+            else:
+                self._retry_task(row, task_id, engine_override=chosen_etype)
+            return
+
+        if act_confirm_one is not None and selected_action == act_confirm_one:
+            if hasattr(self._task_queue, "confirm_pending_tasks"):
+                self._task_queue.confirm_pending_tasks([task_id])
+            self._update_statistics()
+
+        elif selected_action == act_open:
             if has_valid_target:
-                p = os.path.normpath(target_path)
-                if os.path.isdir(p):
-                    os.startfile(p)
-                else:
-                    subprocess.Popen(["explorer", f"/select,{p}"])
+                self._open_path_in_explorer(target_path, missing_prefix="目标路径不存在或已被移动")
             elif has_valid_src:
-                p = os.path.normpath(src_path)
-                subprocess.Popen(["explorer", f"/select,{p}"])
+                self._open_path_in_explorer(src_path, missing_prefix="源路径不存在或已被移动")
 
         elif selected_action == act_open_source:
             if has_valid_src:
-                try:
-                    p = os.path.normpath(src_path)
-                    if os.path.isdir(p):
-                        os.startfile(p)
-                    else:
-                        subprocess.Popen(["explorer", f"/select,{p}"])
-                    logger.info(f"已在资源管理器中定位源路径: {p}")
-                except Exception as e:
-                    logger.error(f"无法在资源管理器中定位源路径 ({src_path}): {e}")
-                    QMessageBox.warning(self, "打开失败", f"无法打开源路径:\n{src_path}\n错误: {e}")
+                self._open_path_in_explorer(src_path, missing_prefix="源路径不存在或已被移动")
 
         elif selected_action == act_copy:
             QGuiApplication.clipboard().setText(copy_candidate)
@@ -1486,6 +1965,27 @@ class MainWindow(QMainWindow):
 
         elif act_detail is not None and selected_action == act_detail:
             self._show_task_detail_dialog(row)
+
+        elif act_include_pending is not None and selected_action == act_include_pending:
+            self._include_skipped_task_as_pending(row, task_id)
+
+        elif selected_action == act_override_out:
+            initial_dir = ov_out or (os.path.dirname(src_path) if src_path else "")
+            chosen_dir = QFileDialog.getExistingDirectory(
+                self, "选择此任务的独立输出目录", initial_dir
+            )
+            if not chosen_dir:
+                return
+            clean_dir = os.path.normpath(os.path.abspath(chosen_dir))
+            if is_pending:
+                self._task_queue.set_task_overrides(task_id, output_dir_override=clean_dir)
+                self._update_statistics()
+            else:
+                self._retry_task(row, task_id, output_dir_override=clean_dir)
+
+        elif act_reset_out is not None and selected_action == act_reset_out:
+            self._task_queue.set_task_overrides(task_id, output_dir_override=None)
+            self._update_statistics()
 
         elif selected_action == act_abort:
             self._abort_task(task_id)
@@ -1502,8 +2002,16 @@ class MainWindow(QMainWindow):
         self._task_queue.abort_task(task_id)
         self._dismiss_modal_for_task(task_id)
 
-    def _retry_task(self, row: int, task_id: str, *, silent_missing: bool = False) -> bool:
-        """重新解压任务。"""
+    def _retry_task(
+        self,
+        row: int,
+        task_id: str,
+        *,
+        silent_missing: bool = False,
+        engine_override=None,
+        output_dir_override: str | None = None,
+    ) -> bool:
+        """重新解压任务（支持单任务引擎与输出目录覆写）。"""
         src_path = self._resolve_task_src_path(task_id)
         if not src_path or not os.path.exists(src_path):
             if not silent_missing:
@@ -1519,14 +2027,24 @@ class MainWindow(QMainWindow):
         self._task_data.pop(task_id, None)
         self._progress_widgets.pop(task_id, None)
 
+        eff_engine_name = (
+            get_engine_display_name(engine_override) if engine_override is not None else ""
+        )
+        if output_dir_override:
+            remark_msg = f"预设输出至: {output_dir_override}"
+        elif engine_override is not None:
+            remark_msg = f"切换引擎 ({eff_engine_name}) 重新解压..."
+        else:
+            remark_msg = "准备重新解压..."
+
         self._task_rows[new_task_id] = row
         self._task_data[new_task_id] = {
             "src_path": src_path,
             "filename": filename,
             "status": "排队中",
-            "engine": "",
+            "engine": eff_engine_name,
             "dest_path": "",
-            "remark": "准备重新解压...",
+            "remark": remark_msg,
         }
 
         for col in range(self._table.columnCount()):
@@ -1535,12 +2053,23 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, new_task_id)
 
         widget = self._ensure_progress_widget(new_task_id, row)
-        widget.update_state(0, 0, "准备重新解压...")
+        widget.update_state(0, 0, remark_msg)
 
         self._set_cell(row, TasksPage.COL_STATUS, "排队中")
-        self._set_cell(row, TasksPage.COL_ENGINE, "")
-        self._set_cell(row, TasksPage.COL_REMARK, "准备重新解压...")
-        self._task_queue.submit_existing(new_task_id, src_path)
+        self._set_cell(row, TasksPage.COL_ENGINE, eff_engine_name)
+        self._set_cell(row, TasksPage.COL_REMARK, remark_msg)
+        is_protected = os.path.splitext(src_path)[1].lower() in PROTECTED_ENDPOINT_EXTS
+        if engine_override is None and output_dir_override is None and not is_protected:
+            self._task_queue.submit_existing(new_task_id, src_path)
+        else:
+            kwargs: dict = {
+                "defer_start": False,
+                "engine_override": engine_override,
+                "output_dir_override": output_dir_override,
+            }
+            if is_protected:
+                kwargs["allow_protected"] = True
+            self._task_queue.submit_existing(new_task_id, src_path, **kwargs)
         self._update_statistics()
         logger.info(f"任务已重新提交入队 [old={task_id}, new={new_task_id}]: {src_path}")
         return True
@@ -1574,10 +2103,22 @@ class MainWindow(QMainWindow):
             self._task_queue.abort_all()
 
     def _remove_task_row(self, row: int, task_id: str):
-        """从表格中移除单行任务；若非终态则防御性先中止任务，并登记已移除集合阻断幽灵行。"""
+        """从表格中移除单行任务；若为待开始同步清理待开始队列，若运行中则防御性先中止任务。"""
         row_status = self._get_cell_text(row, TasksPage.COL_STATUS) if 0 <= row < self._table.rowCount() else ""
         data_status = self._task_data.get(task_id, {}).get("status", "")
-        if task_id and not (_is_terminal_status(row_status) or _is_terminal_status(data_status)):
+        is_pending = (
+            row_status == "待开始"
+            or data_status == "待开始"
+            or (
+                bool(task_id)
+                and hasattr(self._task_queue, "is_pending_confirm")
+                and self._task_queue.is_pending_confirm(task_id)
+            )
+        )
+        if task_id and is_pending:
+            if hasattr(self._task_queue, "remove_pending_task"):
+                self._task_queue.remove_pending_task(task_id)
+        elif task_id and not (_is_terminal_status(row_status) or _is_terminal_status(data_status)):
             logger.info(f"移除非终态任务前防御性中止: {task_id} (status={row_status or data_status})")
             if hasattr(self._task_queue, "abort_task"):
                 self._task_queue.abort_task(task_id)
@@ -1600,7 +2141,7 @@ class MainWindow(QMainWindow):
     # ---------- 底部状态统计栏 ----------
 
     def _update_statistics(self):
-        """刷新底部状态统计栏数据与任务空态。"""
+        """刷新底部状态统计栏数据、右上角确认开始按钮与任务空态。"""
         total = self._table.rowCount()
         success = 0
         failed = 0
@@ -1616,11 +2157,19 @@ class MainWindow(QMainWindow):
                 failed += 1
             elif "跳过" in st:
                 skipped += 1
-            elif st in ("正在提取", "验证密码", "排队中", "待确认继续") or "正在" in st:
+            elif st in ("待开始", "正在提取", "验证密码", "排队中", "待确认继续") or "正在" in st:
                 in_progress += 1
+
+        pending_count = (
+            self._task_queue.pending_confirm_count()
+            if hasattr(self._task_queue, "pending_confirm_count")
+            else 0
+        )
+        auto_confirm = bool(self._config.get("auto_confirm_extract", True))
 
         self._lbl_stats.setText(f"共 {total} 个任务")
         self.tasks_page.status_bar.set_counts(total, success, failed, in_progress, skipped)
+        self.tasks_page.update_confirm_start_state(pending_count, auto_confirm)
         self.tasks_page.btn_retry_failed.setEnabled(failed > 0)
         self.tasks_page.btn_abort_all.setEnabled(in_progress > 0)
         self.tasks_page.apply_status_filter()
@@ -1879,9 +2428,10 @@ class MainWindow(QMainWindow):
 
     def _on_password_mgr_clicked(self):
         logger.info("切换到「密码管理」页面")
-        self.nav.set_current_index(1)
+        pwd_idx = self.stack.indexOf(self.passwords_page)
+        self.nav.set_current_index(pwd_idx)
         self.passwords_page.refresh_table()
-        self.stack.setCurrentIndex(1)
+        self.stack.setCurrentIndex(pwd_idx)
 
     def _on_delete_source_toggled(self, checked: bool):
         self._config.set("delete_source_after_extract", checked)
@@ -1892,9 +2442,10 @@ class MainWindow(QMainWindow):
 
     def _on_settings_clicked(self):
         logger.info("切换到「全局设置」页面")
-        self.nav.set_current_index(2)
+        settings_idx = self.stack.indexOf(self.settings_page)
+        self.nav.set_current_index(settings_idx)
         self.settings_page.reload_from_config()
-        self.stack.setCurrentIndex(2)
+        self.stack.setCurrentIndex(settings_idx)
 
     def _on_settings_page_changed(self, key: str):
         """响应设置页的数据修改。"""
@@ -1921,6 +2472,16 @@ class MainWindow(QMainWindow):
             max_cells = int(self._config.get("max_green_cells", 5) or 5)
             for widget in self._progress_widgets.values():
                 widget.set_max_green_cells(max_cells)
+        if key in (
+            "custom_wallpaper_path",
+            "custom_wallpaper_mask_opacity",
+            "theme",
+            "reset_defaults",
+            "flush",
+        ):
+            self.shell.invalidate_background()
+        if key in ("auto_confirm_extract", "reset_defaults", "flush"):
+            self._update_statistics()
 
     # ---------- 在线更新编排与四道业务安全守卫 ----------
 

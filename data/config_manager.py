@@ -64,6 +64,13 @@ DEFAULT_CONFIG = {
     "auto_check_update": True,            # 启动时后台自动检查更新（12h 节流）
     "update_mirror_prefix": "",           # 可选 GitHub 下载加速前缀（如 https://ghfast.top/），空字符串为直连/跟随系统代理
     "ignored_update_version": "",         # 用户选择“忽略此版本”的版本号（如 "1.3.0"）
+    "window_width": 1160,                 # 主窗口默认宽度
+    "window_height": 760,                 # 主窗口默认高度
+    "window_maximized": False,            # 主窗口是否最大化
+    "nav_collapsed": False,               # 侧边导航栏是否折叠
+    "auto_confirm_extract": True,         # 添加文件后是否自动开始解压（False=先进入待开始确认）
+    "custom_wallpaper_path": "",          # 自定义壁纸背景路径
+    "custom_wallpaper_mask_opacity": 72,  # 自定义壁纸遮罩不透明度 (0-100)
 }
 
 

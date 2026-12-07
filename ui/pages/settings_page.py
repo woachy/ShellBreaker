@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPaintEvent, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -16,6 +18,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -23,12 +26,18 @@ from PySide6.QtWidgets import (
 from core.engine import resolve_bandizip_cli
 from core.sandbox import SandboxManager
 from core.version import APP_NAME, DISPLAY_NAME, __version__
+import data.config_manager as cfg_mod
 from data.config_manager import ConfigManager
 import ui.theme.theme_manager as _theme_manager_mod
 import ui.theme.tokens as _tokens_mod
 from ui.theme.fonts import display_font, text_font
 from ui.theme.tokens import PAGE_MARGIN
 from ui.theme.icons import ICON_CHECK, ICON_DELETE, ICON_REFRESH, glyph_icon, glyph_pixmap
+import ui.theme.monet as _monet_mod
+from ui.theme.monet import (
+    invalidate_wallpaper_cache,
+    resolve_custom_wallpaper_path,
+)
 from ui.theme.theme_manager import (
     ensure_theme,
     get_current_theme,
@@ -68,6 +77,7 @@ _FALLBACK_THEME_REGISTRY: list[tuple[str, str, str, tuple[str, str, str]]] = [
     ("monet_giverny", "莫奈·吉维尼花园", "鼠尾草暖米", ("#F4F3EC", "#4A7C62", "#E8C8B8")),
     ("monet_twilight", "莫奈·暮色鸢尾", "夜幕柔紫", ("#1C1D29", "#8EA4E8", "#4A3F6E")),
     ("monet_wallpaper", "莫奈·壁纸拾色", "随桌面壁纸生成", ("#EEF2F6", "#5A7D9A", "#D4C2D8")),
+    ("monet_custom_wallpaper", "自定义壁纸", "导入图片铺底 · 莫奈浅色拾色", ("#E5F4F9", "#017890", "#9EC0E2")),
 ]
 
 
@@ -135,7 +145,7 @@ class _ThemeSwatchCard(QPushButton):
 
     def _effective_palette(self) -> tuple[QColor, QColor, QColor]:
         bg_hex, accent_hex, bloom_hex = self._palette
-        if self.theme_id == "monet_wallpaper" and self.isChecked():
+        if self.theme_id in ("monet_wallpaper", "monet_custom_wallpaper") and self.isChecked():
             cur = get_current_theme()
             bg_c = QColor(cur.window)
             accent_c = QColor(cur.accent)
@@ -421,7 +431,15 @@ class SettingsPage(QWidget):
         col.addWidget(self.grp_perf)
 
         # ---- 分组：清理与安全 ----
-        self.grp_behavior = SettingsGroup("清理与安全", "解压完成后的源文件清理策略与推广垃圾文件过滤。", self.column)
+        self.grp_behavior = SettingsGroup("清理与安全", "解压启动确认、完成后源文件清理策略与推广垃圾文件过滤。", self.column)
+
+        self.cb_auto_confirm = ToggleSwitch("", self)
+        self.row_auto_confirm = SettingRow(
+            "拖入后自动开始解压",
+            "关闭后，手动拖入或选择的文件将先进入「待开始」状态，点击主页「确认开始」后再统一解压（监听文件夹不受影响）",
+            self.cb_auto_confirm,
+        )
+        self.grp_behavior.add_row(self.row_auto_confirm)
 
         self.combo_delete_source_mode = combo_with_items(DELETE_SOURCE_MODE_ITEMS, self)
         self.combo_delete_source_mode.setMinimumWidth(220)
@@ -525,6 +543,80 @@ class SettingsPage(QWidget):
             card.clicked.connect(lambda _checked=False, tid=theme_id: self._on_theme_card_clicked(tid))
 
         self.grp_appearance.add_row(self.theme_swatch_panel)
+
+        # ---- 自定义壁纸专属配置面板（仅 monet_custom_wallpaper 主题可见） ----
+        self.custom_wallpaper_panel = QWidget(self)
+        wp_panel_lay = QVBoxLayout(self.custom_wallpaper_panel)
+        wp_panel_lay.setContentsMargins(0, 0, 0, 0)
+        wp_panel_lay.setSpacing(0)
+
+        wp_top_div = QFrame(self.custom_wallpaper_panel)
+        wp_top_div.setObjectName("RowDivider")
+        wp_top_div.setFixedHeight(1)
+        wp_panel_lay.addWidget(wp_top_div)
+
+        wp_file_ctrl = QWidget(self.custom_wallpaper_panel)
+        wp_file_ctrl_lay = QHBoxLayout(wp_file_ctrl)
+        wp_file_ctrl_lay.setContentsMargins(0, 0, 0, 0)
+        wp_file_ctrl_lay.setSpacing(8)
+
+        self.lbl_wallpaper_name = QLabel("未选择图片（使用默认浅色拾色）", wp_file_ctrl)
+        self.lbl_wallpaper_name.setObjectName("RowDesc")
+        self.lbl_wallpaper_name.setMaximumWidth(220)
+        wp_file_ctrl_lay.addWidget(self.lbl_wallpaper_name, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_select_wallpaper = QPushButton("选择壁纸图片...", wp_file_ctrl)
+        self.btn_select_wallpaper.setObjectName("Secondary")
+        self.btn_select_wallpaper.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_select_wallpaper.setFixedHeight(30)
+        wp_file_ctrl_lay.addWidget(self.btn_select_wallpaper, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_clear_wallpaper = QPushButton("清除", wp_file_ctrl)
+        self.btn_clear_wallpaper.setObjectName("Subtle")
+        self.btn_clear_wallpaper.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_wallpaper.setFixedHeight(30)
+        self.btn_clear_wallpaper.setEnabled(False)
+        wp_file_ctrl_lay.addWidget(self.btn_clear_wallpaper, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.row_custom_wallpaper = SettingRow(
+            "自定义壁纸图片",
+            "自动缩放至 2560px 内并缓存到程序配置目录，仅保留浅色雾面莫奈拾色",
+            wp_file_ctrl,
+        )
+        wp_panel_lay.addWidget(self.row_custom_wallpaper)
+
+        wp_mid_div = QFrame(self.custom_wallpaper_panel)
+        wp_mid_div.setObjectName("RowDivider")
+        wp_mid_div.setFixedHeight(1)
+        wp_panel_lay.addWidget(wp_mid_div)
+
+        wp_mask_ctrl = QWidget(self.custom_wallpaper_panel)
+        wp_mask_ctrl_lay = QHBoxLayout(wp_mask_ctrl)
+        wp_mask_ctrl_lay.setContentsMargins(0, 0, 0, 0)
+        wp_mask_ctrl_lay.setSpacing(10)
+
+        self.slider_wallpaper_mask = QSlider(Qt.Orientation.Horizontal, wp_mask_ctrl)
+        self.slider_wallpaper_mask.setRange(30, 92)
+        self.slider_wallpaper_mask.setValue(72)
+        self.slider_wallpaper_mask.setMinimumWidth(180)
+        self.slider_wallpaper_mask.setCursor(Qt.CursorShape.PointingHandCursor)
+        wp_mask_ctrl_lay.addWidget(self.slider_wallpaper_mask, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self.lbl_wallpaper_mask_val = QLabel("72%", wp_mask_ctrl)
+        self.lbl_wallpaper_mask_val.setObjectName("StatusText")
+        self.lbl_wallpaper_mask_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_wallpaper_mask_val.setMinimumWidth(38)
+        wp_mask_ctrl_lay.addWidget(self.lbl_wallpaper_mask_val, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.row_wallpaper_mask = SettingRow(
+            "背景遮罩浓度",
+            "调节浅色雾面遮罩不透明度（30%–92%），确保任务列表文字清晰可读",
+            wp_mask_ctrl,
+        )
+        wp_panel_lay.addWidget(self.row_wallpaper_mask)
+
+        self.custom_wallpaper_panel.setVisible(False)
+        self.grp_appearance._card_lay.addWidget(self.custom_wallpaper_panel)
         col.addWidget(self.grp_appearance)
 
         # ---- 分组：高级选项 ----
@@ -615,6 +707,7 @@ class SettingsPage(QWidget):
         self.spin_workers.valueChanged.connect(self._on_workers_changed)
         self.spin_scan_depth.valueChanged.connect(self._on_scan_depth_changed)
         self.spin_min_size.valueChanged.connect(self._on_min_size_changed)
+        self.cb_auto_confirm.toggled.connect(self._on_auto_confirm_toggled)
         self.combo_delete_source_mode.currentIndexChanged.connect(self._on_delete_source_mode_changed)
         self.cb_delete_source.toggled.connect(self._on_delete_source_toggled)
         self.cb_ad_filter.toggled.connect(self._on_ad_filter_toggled)
@@ -623,6 +716,9 @@ class SettingsPage(QWidget):
         self.picker_watch_folder.path_changed.connect(self._on_watch_folder_path_changed)
         self.combo_theme.currentIndexChanged.connect(self._on_theme_combo_changed)
         self.btn_refresh_wallpaper.clicked.connect(self._on_refresh_wallpaper_clicked)
+        self.btn_select_wallpaper.clicked.connect(self._on_select_wallpaper_clicked)
+        self.btn_clear_wallpaper.clicked.connect(self._on_clear_wallpaper_clicked)
+        self.slider_wallpaper_mask.valueChanged.connect(self._on_wallpaper_mask_changed)
         self.cb_nested_limit_confirm.toggled.connect(self._on_nested_limit_confirm_toggled)
         self.spin_nested_confirm_limit.valueChanged.connect(self._on_nested_confirm_limit_changed)
         self.btn_clean_cache.clicked.connect(self._on_clean_cache_clicked)
@@ -774,6 +870,9 @@ class SettingsPage(QWidget):
 
             self.sync_delete_source_from_config()
 
+            auto_confirm_val = cfg.get("auto_confirm_extract", True)
+            self.cb_auto_confirm.setChecked(True if auto_confirm_val is None else bool(auto_confirm_val))
+
             self.cb_ad_filter.setChecked(bool(cfg.get("enable_ad_filter", True)))
             raw_patterns = cfg.get("ad_filter_patterns", [])
             if isinstance(raw_patterns, list):
@@ -789,6 +888,7 @@ class SettingsPage(QWidget):
 
             theme_mode = _normalize_theme_id(cfg.get("theme", "light"))
             self._sync_theme_controls(theme_mode)
+            self._sync_custom_wallpaper_ui(cfg)
 
             self.cb_nested_limit_confirm.setChecked(bool(cfg.get("enable_nested_limit_confirm", True)))
             nested_limit = cfg.get("nested_confirm_limit", 10)
@@ -937,6 +1037,11 @@ class SettingsPage(QWidget):
             return
         self._commit_debounced_save("min_file_size_mb", int(value))
 
+    def _on_auto_confirm_toggled(self, checked: bool):
+        if self._is_loading:
+            return
+        self._commit("auto_confirm_extract", bool(checked))
+
     def _on_delete_source_mode_changed(self, _index: int):
         if self._is_loading:
             return
@@ -995,8 +1100,32 @@ class SettingsPage(QWidget):
         self.row_watch_folder_path.set_error("")
         self._commit("watch_folder_path", path)
 
+    def _sync_custom_wallpaper_ui(self, cfg: dict | None = None) -> None:
+        """同步自定义壁纸名称、清除按钮启用态与遮罩浓度滑块。"""
+        data = cfg if cfg is not None else self._config.get_all()
+        raw_wp = str(data.get("custom_wallpaper_path", "") or "").strip()
+        resolved = resolve_custom_wallpaper_path(raw_wp) if raw_wp else None
+        if resolved is not None:
+            self.lbl_wallpaper_name.setText(resolved.name)
+            self.lbl_wallpaper_name.setToolTip(str(resolved))
+            self.btn_clear_wallpaper.setEnabled(True)
+        else:
+            self.lbl_wallpaper_name.setText("未选择图片（使用默认浅色拾色）")
+            self.lbl_wallpaper_name.setToolTip("")
+            self.btn_clear_wallpaper.setEnabled(False)
+
+        raw_mask = data.get("custom_wallpaper_mask_opacity", 72)
+        try:
+            mask_val = max(30, min(92, int(72 if raw_mask is None else raw_mask)))
+        except (TypeError, ValueError):
+            mask_val = 72
+        self.slider_wallpaper_mask.blockSignals(True)
+        self.slider_wallpaper_mask.setValue(mask_val)
+        self.slider_wallpaper_mask.blockSignals(False)
+        self.lbl_wallpaper_mask_val.setText(f"{mask_val}%")
+
     def _sync_theme_controls(self, theme_id: str) -> None:
-        """静默同步主题下拉框、主题色卡选中态与壁纸重新拾色按钮可见性。"""
+        """静默同步主题下拉框、主题色卡选中态与壁纸控件可见性。"""
         norm = _normalize_theme_id(theme_id)
         self.combo_theme.blockSignals(True)
         idx = self.combo_theme.findData(norm)
@@ -1013,6 +1142,113 @@ class SettingsPage(QWidget):
 
         if hasattr(self, "btn_refresh_wallpaper"):
             self.btn_refresh_wallpaper.setVisible(norm == "monet_wallpaper")
+        if hasattr(self, "custom_wallpaper_panel"):
+            self.custom_wallpaper_panel.setVisible(norm == "monet_custom_wallpaper")
+            if norm == "monet_custom_wallpaper":
+                self._sync_custom_wallpaper_ui()
+
+    def apply_custom_wallpaper_file(self, src_img_path: str | Path) -> bool:
+        """校验、缩放并导入自定义壁纸图片至当前配置目录，触发实时拾色与重绘。"""
+        src = Path(src_img_path)
+        img = QImage(str(src))
+        if img.isNull():
+            QMessageBox.warning(
+                self,
+                "图片无效",
+                f"无法读取所选壁纸图片，请确认文件格式有效：\n{src}",
+            )
+            return False
+
+        if img.width() > 2560 or img.height() > 2560:
+            img = img.scaled(
+                2560,
+                2560,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+
+        data_dir = Path(cfg_mod.CONFIG_PATH).parent
+        data_dir.mkdir(parents=True, exist_ok=True)
+        ext = ".jpg" if src.suffix.lower() in (".jpg", ".jpeg") else ".png"
+        dst_path = data_dir / f"custom_wallpaper{ext}"
+
+        for old_ext in (".png", ".jpg"):
+            old_candidate = data_dir / f"custom_wallpaper{old_ext}"
+            if old_candidate != dst_path and old_candidate.exists():
+                try:
+                    old_candidate.unlink()
+                except OSError:
+                    pass
+
+        saved_ok = img.save(str(dst_path), quality=92 if ext == ".jpg" else -1)
+        if not saved_ok:
+            QMessageBox.warning(self, "保存失败", f"无法写入壁纸缓存文件：\n{dst_path}")
+            return False
+
+        try:
+            app_root = _monet_mod._app_root_dir().resolve()
+            resolved_dst = dst_path.resolve()
+            stored_path = (
+                resolved_dst.relative_to(app_root).as_posix()
+                if resolved_dst.is_relative_to(app_root)
+                else str(resolved_dst)
+            )
+        except OSError:
+            stored_path = str(dst_path.resolve())
+
+        self._config.set("custom_wallpaper_path", stored_path)
+        self._config.save()
+        invalidate_wallpaper_cache()
+        refresh_fn = getattr(_theme_manager_mod, "refresh_dynamic_theme", None)
+        if callable(refresh_fn):
+            refresh_fn()
+        self._sync_custom_wallpaper_ui()
+        for card in self.theme_cards.values():
+            card.update()
+        self._set_status("✓ 已应用自定义壁纸", "saved")
+        self._reset_status_timer.start()
+        self.settingsChanged.emit("custom_wallpaper_path")
+        return True
+
+    def _on_select_wallpaper_clicked(self):
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择自定义壁纸图片",
+            "",
+            "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp);;所有文件 (*.*)",
+        )
+        if not selected:
+            return
+        self.apply_custom_wallpaper_file(selected)
+
+    def _on_clear_wallpaper_clicked(self):
+        data_dir = Path(cfg_mod.CONFIG_PATH).parent
+        for ext in (".png", ".jpg"):
+            candidate = data_dir / f"custom_wallpaper{ext}"
+            if candidate.exists():
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+        self._config.set("custom_wallpaper_path", "")
+        self._config.save()
+        invalidate_wallpaper_cache()
+        refresh_fn = getattr(_theme_manager_mod, "refresh_dynamic_theme", None)
+        if callable(refresh_fn):
+            refresh_fn()
+        self._sync_custom_wallpaper_ui()
+        for card in self.theme_cards.values():
+            card.update()
+        self._set_status("✓ 已清除自定义壁纸", "saved")
+        self._reset_status_timer.start()
+        self.settingsChanged.emit("custom_wallpaper_path")
+
+    def _on_wallpaper_mask_changed(self, value: int):
+        val = max(30, min(92, int(value)))
+        self.lbl_wallpaper_mask_val.setText(f"{val}%")
+        if self._is_loading:
+            return
+        self._commit_debounced_save("custom_wallpaper_mask_opacity", val)
 
     def _apply_theme_selection(self, mode: str) -> None:
         norm = _normalize_theme_id(mode)
@@ -1102,6 +1338,7 @@ class SettingsPage(QWidget):
             self._save_timer.stop()
         self._save_dirty = False
         self._config.reset_defaults()
+        invalidate_wallpaper_cache()
         self.reload_from_config()
         set_theme(self._config.get("theme", "light"))
         self._set_status_reset()
@@ -1225,11 +1462,16 @@ class SettingsPage(QWidget):
         self._config.set("max_scan_depth", int(self.spin_scan_depth.value()))
         self._config.set("min_file_size_mb", int(self.spin_min_size.value()))
         self._config.set("delete_source_mode", del_mode)
+        self._config.set("auto_confirm_extract", bool(self.cb_auto_confirm.isChecked()))
         self._config.set("enable_ad_filter", bool(self.cb_ad_filter.isChecked()))
         self._config.set("ad_filter_patterns", patterns)
         self._config.set("enable_watch_folder", bool(self.cb_watch_folder.isChecked()))
         self._config.set("watch_folder_path", watch_path)
         self._config.set("theme", theme_mode)
+        self._config.set(
+            "custom_wallpaper_mask_opacity",
+            max(30, min(92, int(self.slider_wallpaper_mask.value()))),
+        )
         self._config.set("enable_nested_limit_confirm", bool(self.cb_nested_limit_confirm.isChecked()))
         self._config.set("nested_confirm_limit", int(self.spin_nested_confirm_limit.value()))
         self._config.set("auto_check_update", bool(self.cb_auto_check_update.isChecked()))

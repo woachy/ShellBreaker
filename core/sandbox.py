@@ -41,7 +41,7 @@ _JOURNAL_LOCK = threading.RLock()
 
 # 已知的压缩包后缀（无需重命名的合法后缀）
 KNOWN_ARCHIVE_EXTS = {
-    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".lz4", ".zst",
     ".arj", ".lzh", ".cab", ".iso", ".uue", ".z", ".001",
 }
 
@@ -652,6 +652,10 @@ def detect_embedded_archive(
                 return ".bz2", 0
             if header.startswith(b"\xfd7zXZ\x00"):
                 return ".xz", 0
+            if header[:4] in (b"\x04\x22\x4d\x18", b"\x02\x21\x4c\x18"):
+                return ".lz4", 0
+            if header[:4] == b"\x28\xb5\x2f\xfd":
+                return ".zst", 0
 
             # 2. 若属于常见媒体载体头：优先 O(1) ZIP EOCD 探测，其次强校验流式扫描 7z/RAR4/RAR5
             if _is_media_carrier_header(header):
@@ -1291,16 +1295,25 @@ class SandboxManager:
 
     # ---------- 文件准备（铁律四）----------
 
-    def prepare_file(self, src_path: str | Path, sandbox: Path) -> Path:
+    def prepare_file(
+        self,
+        src_path: str | Path,
+        sandbox: Path,
+        allow_protected: bool = False,
+    ) -> Path:
         src = Path(src_path).resolve()
         if not src.exists():
             raise SandboxError(f"源文件不存在: {src}")
 
         ext = src.suffix.lower()
 
-        # 终点白名单保护：.apk (及 .exe, .msi) 绝不作为压缩包拆解
+        # 终点白名单保护：.apk (及 .exe, .msi) 默认绝对禁止作为压缩包拆解；
+        # 仅当用户在 UI 显式执行「纳入待解压」/「重新解压」强制放行时才允许直接尝试。
         if ext in PROTECTED_ENDPOINT_EXTS:
-            raise SandboxError(f"受保护的终点程序文件 ({ext})，禁止作为压缩包解压: {src.name}")
+            if not allow_protected:
+                raise SandboxError(f"受保护的终点程序文件 ({ext})，禁止作为压缩包解压: {src.name}")
+            logger.info(f"用户显式放行受保护终点文件 ({ext}) 进入解压试探: {src.name}")
+            return src
 
         is_known = ext in KNOWN_ARCHIVE_EXTS
         if PART_PATTERN.match(src.name) or is_primary_part(src.name) or is_secondary_volume(src):

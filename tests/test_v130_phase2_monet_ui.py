@@ -94,10 +94,10 @@ def isolated_ui_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def test_six_themes_tokens_and_native_dialog_anti_black_pixels(isolated_ui_env):
-    """校验 6 套内置主题双轨令牌合法性、无残留 @token、双光晕缓存与铁律 D.1（QMessageBox/QInputDialog 绝不黑底）。"""
+    """校验 7 套内置主题双轨令牌合法性、无残留 @token、双光晕缓存与铁律 D.1（QMessageBox/QInputDialog 绝不黑底）。"""
     app = QApplication.instance() or QApplication([])
     ensure_theme(app, "light")
-    assert len(THEME_REGISTRY) == 6
+    assert len(THEME_REGISTRY) == 7
     assert set(VALID_THEME_IDS) == {
         "light",
         "dark",
@@ -105,6 +105,7 @@ def test_six_themes_tokens_and_native_dialog_anti_black_pixels(isolated_ui_env):
         "monet_giverny",
         "monet_twilight",
         "monet_wallpaper",
+        "monet_custom_wallpaper",
     }
 
     win = MainWindow()
@@ -262,7 +263,7 @@ def test_wallpaper_oklch_monet_generator_from_synthetic_images(
 def test_settings_page_3x2_swatches_bidirectional_sync_and_wallpaper_refresh(
     isolated_ui_env, monkeypatch: pytest.MonkeyPatch
 ):
-    """验证 SettingsPage 3×2 主题色卡点击与 combo_theme 双向同步及壁纸重新拾色刷新。"""
+    """验证 SettingsPage 3×3 主题色卡点击与 combo_theme 双向同步及壁纸重新拾色刷新。"""
     tmp_path, cfg, _pwd = isolated_ui_env
     app = QApplication.instance() or QApplication([])
     ensure_theme(app, "light")
@@ -287,10 +288,10 @@ def test_settings_page_3x2_swatches_bidirectional_sync_and_wallpaper_refresh(
     sp.show()
     app.processEvents()
     try:
-        # 6 张主题色卡齐备且为 3×2 网格排布，每张色卡完整高度 >= 64px（绝不裁切副标题）
-        assert len(sp.theme_cards) == 6
+        # 7 张主题色卡齐备且为 3×3 网格排布，每张色卡完整高度 >= 64px（绝不裁切副标题）
+        assert len(sp.theme_cards) == 7
         grid = sp.theme_swatch_panel.layout()
-        assert grid.rowCount() == 2 and grid.columnCount() == 3
+        assert grid.rowCount() == 3 and grid.columnCount() == 3
         for card in sp.theme_cards.values():
             assert card.height() >= 64, f"色卡 {card.theme_id} 高度异常被裁切: {card.height()}"
 
