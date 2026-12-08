@@ -809,42 +809,58 @@ def check_volume_completeness(
         ]
         return (len(missing) == 0, missing)
 
-    # 3. 经典 .rar + .r00, .r01, ...
-    m_classic_rar = re.match(r"^(.*)\.(?:rar|r\d{2})$", name, re.IGNORECASE)
+    # 3. 经典 .rar + .r00, .r01, ...（支持 >= 100 卷的 .r100+，并校验主卷 .rar 存在性）
+    m_classic_rar = re.match(r"^(.*)\.(?:rar|r\d{2,})$", name, re.IGNORECASE)
     if m_classic_rar:
-        base = re.escape(m_classic_rar.group(1))
-        pattern = re.compile(rf"^{base}\.r(\d{{2}})$", re.IGNORECASE)
+        base_raw = m_classic_rar.group(1)
+        base = re.escape(base_raw)
+        pattern = re.compile(rf"^{base}\.r(\d{{2,}})$", re.IGNORECASE)
+        main_name_lower = f"{base_raw}.rar".lower()
+        has_main = False
         r_nums: set[int] = set()
         for entry in sibling_files:
+            if entry.name.lower() == main_name_lower:
+                has_main = True
             m = pattern.match(entry.name)
             if m:
                 r_nums.add(int(m.group(1)))
         if not r_nums:
             return True, []
-        missing = [
+        missing = []
+        if not has_main:
+            missing.append("rar")
+        missing.extend(
             f"r{k:02d}"
             for k in range(0, max(r_nums) + 1)
             if k not in r_nums
-        ]
+        )
         return (len(missing) == 0, missing)
 
-    # 4. 经典 .zip + .z01, .z02, ...
-    m_classic_zip = re.match(r"^(.*)\.(?:zip|z\d{2})$", name, re.IGNORECASE)
+    # 4. 经典 .zip + .z01, .z02, ...（支持 >= 100 卷的 .z100+，并校验主卷 .zip 存在性）
+    m_classic_zip = re.match(r"^(.*)\.(?:zip|z\d{2,})$", name, re.IGNORECASE)
     if m_classic_zip:
-        base = re.escape(m_classic_zip.group(1))
-        pattern = re.compile(rf"^{base}\.z(\d{{2}})$", re.IGNORECASE)
+        base_raw = m_classic_zip.group(1)
+        base = re.escape(base_raw)
+        pattern = re.compile(rf"^{base}\.z(\d{{2,}})$", re.IGNORECASE)
+        main_name_lower = f"{base_raw}.zip".lower()
+        has_main = False
         z_nums: set[int] = set()
         for entry in sibling_files:
+            if entry.name.lower() == main_name_lower:
+                has_main = True
             m = pattern.match(entry.name)
             if m:
                 z_nums.add(int(m.group(1)))
         if not z_nums:
             return True, []
-        missing = [
+        missing = []
+        if not has_main:
+            missing.append("zip")
+        missing.extend(
             f"z{k:02d}"
             for k in range(1, max(z_nums) + 1)
             if k not in z_nums
-        ]
+        )
         return (len(missing) == 0, missing)
 
     return True, []

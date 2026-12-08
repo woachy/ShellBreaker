@@ -100,6 +100,8 @@ from ui.widgets.update_dialog import UpdateDialog, UpdateNoticeDialog
 
 logger = logging.getLogger("ShellBreaker.MainWindow")
 
+_UNSET = object()
+
 # 任务状态 → 展示颜色（语义色由主题令牌提供，这里保留常量以便外部引用）
 STATUS_COLORS = {
     "成功": "#0F7B0F",
@@ -1233,6 +1235,8 @@ class MainWindow(QMainWindow):
                 "engine": "",
                 "dest_path": "",
                 "remark": "等待确认开始" if defer else "",
+                "engine_override": None,
+                "output_dir_override": None,
             }
 
             # 受保护终点程序检查 (.apk, .exe, .msi)
@@ -1419,6 +1423,8 @@ class MainWindow(QMainWindow):
                 "engine": "",
                 "dest_path": "",
                 "remark": "",
+                "engine_override": None,
+                "output_dir_override": None,
             }
         elif src_path:
             info["src_path"] = src_path
@@ -1446,6 +1452,8 @@ class MainWindow(QMainWindow):
                     "engine": engine,
                     "dest_path": "",
                     "remark": remark,
+                    "engine_override": None,
+                    "output_dir_override": None,
                 }
 
         # 更新元数据记录（先记录变更前状态，防止未执行的「待开始」任务在中止/退出时污染历史记录）
@@ -1463,6 +1471,23 @@ class MainWindow(QMainWindow):
                 self._task_data[task_id]["remark"] = remark
                 if status == "成功":
                     self._task_data[task_id]["dest_path"] = remark
+            if hasattr(self._task_queue, "get_task_overrides"):
+                if status == "待开始":
+                    try:
+                        q_eng, q_out = self._task_queue.get_task_overrides(task_id)
+                        self._task_data[task_id]["engine_override"] = q_eng
+                        self._task_data[task_id]["output_dir_override"] = q_out
+                    except Exception:
+                        pass
+                elif not _is_terminal_status(status):
+                    try:
+                        q_eng, q_out = self._task_queue.get_task_overrides(task_id)
+                        if q_eng is not None:
+                            self._task_data[task_id]["engine_override"] = q_eng
+                        if q_out is not None:
+                            self._task_data[task_id]["output_dir_override"] = q_out
+                    except Exception:
+                        pass
 
         if filename:
             item = self._table.item(row, TasksPage.COL_FILENAME)
@@ -1714,6 +1739,8 @@ class MainWindow(QMainWindow):
             "engine": "",
             "dest_path": "",
             "remark": "等待确认开始",
+            "engine_override": None,
+            "output_dir_override": None,
         }
 
         for col in range(self._table.columnCount()):
@@ -1896,13 +1923,20 @@ class MainWindow(QMainWindow):
         has_valid_target = bool(target_path and os.path.exists(os.path.normpath(target_path)))
         has_valid_src = bool(src_path and os.path.exists(os.path.normpath(src_path)))
 
-        ov_eng = None
-        ov_out = None
+        ov_eng = info.get("engine_override")
+        ov_out = info.get("output_dir_override")
         if hasattr(self._task_queue, "get_task_overrides") and task_id:
             try:
-                ov_eng, ov_out = self._task_queue.get_task_overrides(task_id)
+                q_eng, q_out = self._task_queue.get_task_overrides(task_id)
+                if is_pending:
+                    ov_eng, ov_out = q_eng, q_out
+                else:
+                    if ov_eng is None:
+                        ov_eng = q_eng
+                    if ov_out is None:
+                        ov_out = q_out
             except Exception:
-                ov_eng, ov_out = None, None
+                pass
 
         theme = get_current_theme()
         menu = QMenu(self)
@@ -2004,6 +2038,8 @@ class MainWindow(QMainWindow):
             chosen_etype = action_data[1]
             if cur_is_pending:
                 self._task_queue.set_task_overrides(task_id, engine_override=chosen_etype)
+                if task_id in self._task_data:
+                    self._task_data[task_id]["engine_override"] = chosen_etype
                 self._update_statistics()
             elif cur_is_terminal:
                 self._retry_task(cur_row, task_id, engine_override=chosen_etype)
@@ -2050,6 +2086,8 @@ class MainWindow(QMainWindow):
             clean_dir = os.path.normpath(os.path.abspath(chosen_dir))
             if cur_status == "待开始":
                 self._task_queue.set_task_overrides(task_id, output_dir_override=clean_dir)
+                if task_id in self._task_data:
+                    self._task_data[task_id]["output_dir_override"] = clean_dir
                 self._update_statistics()
             elif _is_terminal_status(cur_status):
                 self._retry_task(cur_row, task_id, output_dir_override=clean_dir)
@@ -2057,6 +2095,8 @@ class MainWindow(QMainWindow):
         elif act_reset_out is not None and selected_action == act_reset_out:
             if cur_is_pending:
                 self._task_queue.set_task_overrides(task_id, output_dir_override=None)
+                if task_id in self._task_data:
+                    self._task_data[task_id]["output_dir_override"] = None
                 self._update_statistics()
 
         elif selected_action == act_abort:
@@ -2098,10 +2138,10 @@ class MainWindow(QMainWindow):
         task_id: str,
         *,
         silent_missing: bool = False,
-        engine_override=None,
-        output_dir_override: str | None = None,
+        engine_override=_UNSET,
+        output_dir_override=_UNSET,
     ) -> bool:
-        """重新解压任务（支持单任务引擎与输出目录覆写）。"""
+        """重新解压任务（支持单任务引擎与输出目录覆写，未显式传入时继承既有覆写）。"""
         resolved_row = self._resolve_row_for_task(task_id, row)
         if resolved_row is None:
             return False
@@ -2114,6 +2154,31 @@ class MainWindow(QMainWindow):
 
         filename = os.path.basename(src_path)
 
+        prev_data = self._task_data.get(task_id, {})
+        q_eng, q_out = (None, None)
+        if task_id and hasattr(self._task_queue, "get_task_overrides"):
+            try:
+                q_eng, q_out = self._task_queue.get_task_overrides(task_id)
+            except Exception:
+                q_eng, q_out = (None, None)
+
+        if engine_override is _UNSET:
+            eff_engine_override = prev_data.get("engine_override")
+            if eff_engine_override is None:
+                eff_engine_override = q_eng
+        else:
+            eff_engine_override = engine_override
+
+        if output_dir_override is _UNSET:
+            eff_output_dir_override = prev_data.get("output_dir_override")
+            if eff_output_dir_override is None:
+                eff_output_dir_override = q_out
+        else:
+            eff_output_dir_override = output_dir_override
+
+        if isinstance(eff_output_dir_override, str):
+            eff_output_dir_override = eff_output_dir_override.strip() or None
+
         new_task_id = str(uuid.uuid4())[:8]
         if task_id:
             self._removed_task_ids.add(task_id)
@@ -2122,11 +2187,11 @@ class MainWindow(QMainWindow):
         self._progress_widgets.pop(task_id, None)
 
         eff_engine_name = (
-            get_engine_display_name(engine_override) if engine_override is not None else ""
+            get_engine_display_name(eff_engine_override) if eff_engine_override is not None else ""
         )
-        if output_dir_override:
-            remark_msg = f"预设输出至: {output_dir_override}"
-        elif engine_override is not None:
+        if eff_output_dir_override:
+            remark_msg = f"预设输出至: {eff_output_dir_override}"
+        elif eff_engine_override is not None:
             remark_msg = f"切换引擎 ({eff_engine_name}) 重新解压..."
         else:
             remark_msg = "准备重新解压..."
@@ -2139,6 +2204,8 @@ class MainWindow(QMainWindow):
             "engine": eff_engine_name,
             "dest_path": "",
             "remark": remark_msg,
+            "engine_override": eff_engine_override,
+            "output_dir_override": eff_output_dir_override,
         }
 
         for col in range(self._table.columnCount()):
@@ -2153,13 +2220,13 @@ class MainWindow(QMainWindow):
         self._set_cell(row, TasksPage.COL_ENGINE, eff_engine_name)
         self._set_cell(row, TasksPage.COL_REMARK, remark_msg)
         is_protected = os.path.splitext(src_path)[1].lower() in PROTECTED_ENDPOINT_EXTS
-        if engine_override is None and output_dir_override is None and not is_protected:
+        if eff_engine_override is None and eff_output_dir_override is None and not is_protected:
             self._task_queue.submit_existing(new_task_id, src_path)
         else:
             kwargs: dict = {
                 "defer_start": False,
-                "engine_override": engine_override,
-                "output_dir_override": output_dir_override,
+                "engine_override": eff_engine_override,
+                "output_dir_override": eff_output_dir_override,
             }
             if is_protected:
                 kwargs["allow_protected"] = True

@@ -1013,6 +1013,12 @@ class TestFastPrecheckEngineAndPipeline:
         assert pwd_extracts == ["user_manual_pwd"]
 
     def test_pipeline_fast_precheck_corrupt_archive_raises_immediately(self, tmp_path, monkeypatch):
+        """
+        P1-3 升级契约：Step 1 已确认归档需要密码 (had_password_issue=True) 后，
+        若快速预检 test_password 抛出 ExtractionFailedError，应立即终止后续预检
+        (test_calls 仅包含首个密码) 并优雅降级回退到常规 extract() 密码库循环，
+        绝不把已知加密包误判为损坏而放弃密码库与手动输入。
+        """
         monkeypatch.setattr(pipeline_mod, "FAST_PRECHECK_MIN_SIZE_BYTES", 10)
         cfg = _make_isolated_config(tmp_path, monkeypatch)
         pm = _make_isolated_pwd_manager(tmp_path, monkeypatch)
@@ -1029,7 +1035,7 @@ class TestFastPrecheckEngineAndPipeline:
                 self.extract_calls.append((Path(archive).name, password))
                 if password is None:
                     raise PasswordRequiredError(str(archive), "encrypted")
-                raise AssertionError("extract should not be called after corrupt precheck")
+                raise ExtractionFailedError(str(archive), 3, "CRC corrupt archive")
 
             def test_password(self, archive, password=None, timeout=60, task_id=None) -> bool:
                 self.test_calls.append((Path(archive).name, password))
@@ -1051,12 +1057,12 @@ class TestFastPrecheckEngineAndPipeline:
             wait_for_password=_wait_pwd,
         )
 
-        with pytest.raises(ExtractionFailedError):
+        with pytest.raises(PasswordRequiredError):
             pipeline.extract_with_smart_passwords(
                 "t_corrupt", arch, str(dest), ["p1", "p2", "p3", "p4"], label="测试"
             )
 
-        # 第一次预检遇坏包即刻上抛终止：后续密码不再试探，不调用 wait_for_password，无候选 extract
+        # 预检遇 ExtractionFailedError 立即终止后续 test_password，降级走常规 extract 密码库循环，全败后允许手动输入/取消
         assert [pwd for _, pwd in engine.test_calls] == ["p1"]
-        assert [pwd for _, pwd in engine.extract_calls if pwd is not None] == []
-        assert wait_called is False
+        assert [pwd for _, pwd in engine.extract_calls if pwd is not None] == ["p1", "p2", "p3", "p4"]
+        assert wait_called is True

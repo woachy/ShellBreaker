@@ -809,14 +809,20 @@ def test_single_task_overrides_and_hover_row_more_button(
             and win._get_cell_text(0, TasksPage.COL_STATUS) == "成功",
             timeout_s=15.0,
         )
+        # 单任务引擎覆写在改输出目录重试后完整保留，因此当前引擎仍为 target_disp
+        assert win._get_cell_text(0, TasksPage.COL_ENGINE) == target_disp
 
-        # 在「成功」终态下点「切换引擎解压」也立即启动重解
+        # 在「成功」终态下点「切换引擎解压」也立即启动重解（刷新含"（当前）"后缀的最新菜单项文本）
         choose_top[0] = None
-        choose_sub[0] = ("切换引擎解压", eng_item_key)
+        eng_item_key_after_override = next(
+            k for k in sub_map["切换引擎解压"] if k.startswith(target_disp)
+        )
+        choose_sub[0] = ("切换引擎解压", eng_item_key_after_override)
         with patch.object(win._task_queue, "submit_existing") as mock_sub:
             win._on_table_context_menu(pos0)
             mock_sub.assert_called_once()
             assert mock_sub.call_args.kwargs["engine_override"] == target_etype
+            assert mock_sub.call_args.kwargs["output_dir_override"] == str(override_out_2)
 
         # 在「失败」终态下同样支持「切换引擎解压」原地使用 engine_override 重新启动
         win._on_task_registered("t_fail_sw", str(z_override))

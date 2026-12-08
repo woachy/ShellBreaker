@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from pathlib import Path
 from enum import Enum, auto
 from typing import Optional, Callable
@@ -126,57 +127,431 @@ def resolve_bandizip_cli(path_or_dir: str | Path) -> Optional[str]:
     return None
 
 
+_SPLIT_ZIP_ENC_CACHE_MAX = 256
+_SPLIT_ZIP_ENC_CACHE: dict[tuple[str, int, int], bool] = {}
+_SPLIT_ZIP_ENC_LOCK = threading.Lock()
+_NUMERIC_SPLIT_RE = re.compile(r"\.\d{3,}$")
+
+
 def _is_encrypted_zip(archive_path: Path | str) -> bool:
     """
-    O(1) 精确判别文件是否为包含加密成员的合法 ZIP（原生兼容 MP4+ZIP 偏移图种）：
-    读取中央目录 infolist() 检查任一成员 flag_bits & 0x1 是否置位；
-    非 ZIP、损坏假包或 IO 异常安全返回 False，守护 Bug #3 防盲跑密码库红线。
+    O(1) 精确判别文件是否为包含加密成员的合法 ZIP（原生兼容 MP4+ZIP 偏移图种，
+    以及 7z 风格数字分卷 .zip.001 / 纯 .001 ZIP）：
+    1. 优先通过 zipfile.ZipFile 检查中央目录 infolist() 中任一成员 flag_bits & 0x1；
+    2. 对标准 zipfile 无法直接打开的数字分卷首卷（匹配 .\\d{3,}$ 且前 4 字节为 PK\\x03\\x04），
+       优先通过缓存 + 7z l -slt -p -- 检查 Encrypted = +（失败/超时不写脏缓存），
+       无 7z.exe 时保守回退解析首个 Local File Header 的加密标志位；
+    3. 非 ZIP、损坏假包或 IO 异常安全返回 False，守护 Bug #3 防盲跑密码库红线。
     """
     try:
         with zipfile.ZipFile(archive_path, "r") as zf:
             return any(bool(info.flag_bits & 0x1) for info in zf.infolist())
     except (zipfile.BadZipFile, OSError, ValueError, RuntimeError):
+        pass
+
+    try:
+        p = Path(archive_path)
+        if not _NUMERIC_SPLIT_RE.search(p.name):
+            return False
+        resolved = p.resolve()
+        if not resolved.is_file():
+            return False
+        st = resolved.stat()
+        with open(resolved, "rb") as f:
+            hdr = f.read(30)
+        if len(hdr) < 4 or hdr[:4] != b"PK\x03\x04":
+            return False
+    except OSError:
         return False
+
+    cache_key = (os.path.normcase(str(resolved)), st.st_size, st.st_mtime_ns)
+    with _SPLIT_ZIP_ENC_LOCK:
+        cached = _SPLIT_ZIP_ENC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    sevenzip_exe = _find_sevenzip_cli()
+    if sevenzip_exe:
+        cmd = [sevenzip_exe, "l", "-slt", "-p", "--", str(resolved)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            if proc.returncode != 0:
+                return False
+            stdout = BaseEngine._decode_output(proc.stdout or b"")
+            is_enc = bool(_7Z_SLT_ENCRYPTED_RE.search(stdout))
+            with _SPLIT_ZIP_ENC_LOCK:
+                if (
+                    cache_key not in _SPLIT_ZIP_ENC_CACHE
+                    and len(_SPLIT_ZIP_ENC_CACHE) >= _SPLIT_ZIP_ENC_CACHE_MAX
+                ):
+                    oldest_key = next(iter(_SPLIT_ZIP_ENC_CACHE))
+                    _SPLIT_ZIP_ENC_CACHE.pop(oldest_key, None)
+                _SPLIT_ZIP_ENC_CACHE[cache_key] = is_enc
+            return is_enc
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.debug(f"分卷 ZIP 加密状态探测子进程异常 ({resolved.name}): {exc}")
+            return False
+
+    # 无 7z.exe 时保守回退解析首个 Local File Header (offset 6..8 flag_bits & 0x1)
+    try:
+        if len(hdr) >= 30 and hdr[:4] == b"PK\x03\x04":
+            gp_flag = struct.unpack("<H", hdr[6:8])[0]
+            fname_len = struct.unpack("<H", hdr[26:28])[0]
+            if 0 < fname_len <= 4096 and 30 + fname_len <= st.st_size:
+                return bool(gp_flag & 0x1)
+    except struct.error:
+        return False
+    return False
+
+
+def _parse_rar_header_encrypted_bytes(hdr: bytes) -> bool:
+    """解析 RAR4 / RAR5 起始 32 字节判断是否为加密文件头 (-hp)。"""
+    if hdr.startswith(b"Rar!\x1a\x07\x00") and len(hdr) >= 14:
+        _crc, head_type, head_flags, _head_size = struct.unpack("<HBHH", hdr[7:14])
+        return head_type == 0x73 and bool(head_flags & 0x0080)
+    if hdr.startswith(b"Rar!\x1a\x07\x01\x00") and len(hdr) >= 14:
+        # 跳过 8B 签名 + 4B head_crc，解析 vint head_size 后读取首个 vint head_type
+        pos = 12
+        limit = min(len(hdr), pos + 10)
+        while pos < limit:
+            b = hdr[pos]
+            pos += 1
+            if not (b & 0x80):
+                break
+        else:
+            return False
+        if pos >= len(hdr):
+            return False
+        head_type = 0
+        shift = 0
+        limit_t = min(len(hdr), pos + 10)
+        while pos < limit_t:
+            b = hdr[pos]
+            pos += 1
+            head_type |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return head_type == 4
+            shift += 7
+    return False
+
+
+_RAR_HDR_ENC_CACHE_MAX = 256
+_RAR_HDR_ENC_CACHE: dict[tuple[str, int, int], bool] = {}
+_RAR_HDR_ENC_LOCK = threading.Lock()
 
 
 def _is_header_encrypted_rar(archive_path: Path | str) -> bool:
     """
-    O(1) 判别文件是否为加密文件头 (-hp) 的 RAR4 / RAR5 归档：
+    O(1) 判别文件是否为加密文件头 (-hp) 的 RAR4 / RAR5 归档（支持偏移 > 0 媒体图种）：
     - RAR4: MAIN_HEAD (0x73) 的 MHD_PASSWORD 位 (0x0080) 置位；
-    - RAR5: 8 字节签名后首个块类型为 4 (Archive Encryption Header)。
+    - RAR5: 8 字节签名后首个块类型为 4 (Archive Encryption Header)；
+    - 偏移 0 命中 RAR 签名直接 O(1) 返回不写缓存；非偏移 0 扫描路径走 256 条线程安全缓存，
+      防止大媒体文件在多密循环中重复读盘。
     """
     try:
-        with open(archive_path, "rb") as f:
+        resolved = Path(archive_path).resolve()
+        if not resolved.is_file():
+            return False
+        with open(resolved, "rb") as f:
             hdr = f.read(32)
-        if hdr.startswith(b"Rar!\x1a\x07\x00") and len(hdr) >= 14:
-            _crc, head_type, head_flags, _head_size = struct.unpack("<HBHH", hdr[7:14])
-            return head_type == 0x73 and bool(head_flags & 0x0080)
-        if hdr.startswith(b"Rar!\x1a\x07\x01\x00") and len(hdr) >= 14:
-            # 跳过 8B 签名 + 4B head_crc，解析 vint head_size 后读取首个 vint head_type
-            pos = 12
-            limit = min(len(hdr), pos + 10)
-            while pos < limit:
-                b = hdr[pos]
-                pos += 1
-                if not (b & 0x80):
-                    break
-            else:
-                return False
-            if pos >= len(hdr):
-                return False
-            head_type = 0
-            shift = 0
-            limit_t = min(len(hdr), pos + 10)
-            while pos < limit_t:
-                b = hdr[pos]
-                pos += 1
-                head_type |= (b & 0x7F) << shift
-                if not (b & 0x80):
-                    return head_type == 4
-                shift += 7
+            if hdr.startswith(b"Rar!\x1a\x07"):
+                return _parse_rar_header_encrypted_bytes(hdr)
+            st = resolved.stat()
+            cache_key = (os.path.normcase(str(resolved)), st.st_size, st.st_mtime_ns)
+            with _RAR_HDR_ENC_LOCK:
+                cached = _RAR_HDR_ENC_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+
+            from core.sandbox import detect_embedded_archive
+            emb_ext, emb_offset = detect_embedded_archive(resolved)
+            is_enc = False
+            if emb_ext == ".rar" and emb_offset > 0:
+                f.seek(emb_offset)
+                emb_hdr = f.read(32)
+                is_enc = _parse_rar_header_encrypted_bytes(emb_hdr)
+            with _RAR_HDR_ENC_LOCK:
+                if (
+                    cache_key not in _RAR_HDR_ENC_CACHE
+                    and len(_RAR_HDR_ENC_CACHE) >= _RAR_HDR_ENC_CACHE_MAX
+                ):
+                    oldest_key = next(iter(_RAR_HDR_ENC_CACHE))
+                    _RAR_HDR_ENC_CACHE.pop(oldest_key, None)
+                _RAR_HDR_ENC_CACHE[cache_key] = is_enc
+            return is_enc
     except (OSError, struct.error):
         return False
-    return False
+
+
+_7Z_MAGIC = b"7z\xbc\xaf'\x1c"
+_7Z_ENC_STATE_CACHE_MAX = 256
+_7Z_ENC_STATE_CACHE: dict[tuple[str, int, int], str] = {}
+_7Z_SMALLEST_MEMBER_CACHE: dict[tuple[str, int, int], Optional[str]] = {}
+_7Z_ENC_STATE_LOCK = threading.Lock()
+_7Z_SLT_ENCRYPTED_RE = re.compile(r"(?m)^\s*Encrypted\s*=\s*\+\s*$")
+_7Z_SLT_METHOD_AES_RE = re.compile(r"(?m)^\s*Method\s*=.*7zAES")
+
+
+def _probe_7z_encryption_pure_python(archive_path: Path) -> str:
+    """
+    无 7z.exe 时的纯 Python 兜底探测：
+    校验 32B StartHeader CRC32 与单文件内完整的 NextHeader CRC32，
+    若 NextHeader[0] == 0x17 (kEncodedHeader) 且包含 7zAES codec ID (06 F1 07 01)，返回 'header'。
+    """
+    try:
+        file_size = archive_path.stat().st_size
+        if file_size < 32:
+            return "none"
+        with open(archive_path, "rb") as f:
+            sig_hdr = f.read(32)
+            if len(sig_hdr) < 32 or not sig_hdr.startswith(_7Z_MAGIC):
+                return "none"
+            start_hdr_crc = struct.unpack("<I", sig_hdr[8:12])[0]
+            start_hdr_body = sig_hdr[12:32]
+            if (zlib.crc32(start_hdr_body) & 0xFFFFFFFF) != start_hdr_crc:
+                return "none"
+            next_offset, next_size, next_crc = struct.unpack("<QQI", start_hdr_body)
+            if next_size == 0 or next_size > 16 * 1024 * 1024:
+                return "none"
+            hdr_abs_offset = 32 + next_offset
+            if hdr_abs_offset + next_size > file_size:
+                return "none"
+            f.seek(hdr_abs_offset)
+            next_hdr = f.read(next_size)
+        if len(next_hdr) != next_size:
+            return "none"
+        if (zlib.crc32(next_hdr) & 0xFFFFFFFF) != next_crc:
+            return "none"
+        if next_hdr[0] == 0x17 and b"\x06\xf1\x07\x01" in next_hdr:
+            return "header"
+    except (OSError, struct.error):
+        return "none"
+    return "none"
+
+
+def _get_7z_encryption_state(archive_path: Path | str) -> str:
+    """
+    单一真相源：轻量探测 7z 归档（含单卷 .7z 与分卷首卷 .7z.001）加密状态。
+    返回值三态：
+    - "none": 非 7z、未加密或真损坏/缺卷
+    - "content": 仅加密内容 (-mhe=off)
+    - "header": 加密文件头/文件名 (-mhe=on)
+    """
+    try:
+        resolved = Path(archive_path).resolve()
+        if not resolved.is_file():
+            return "none"
+        st = resolved.stat()
+    except OSError:
+        return "none"
+
+    cache_key = (os.path.normcase(str(resolved)), st.st_size, st.st_mtime_ns)
+    with _7Z_ENC_STATE_LOCK:
+        cached = _7Z_ENC_STATE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    # O(1) 快速门控：非 7z 魔数直接返回 "none"，零子进程开销且不污染缓存
+    try:
+        with open(resolved, "rb") as f:
+            magic = f.read(6)
+    except OSError:
+        return "none"
+    if magic != _7Z_MAGIC:
+        return "none"
+
+    state = "none"
+    should_cache = False
+    smallest_member: Optional[str] = None
+    sevenzip_exe = _find_sevenzip_cli()
+    if sevenzip_exe:
+        cmd = [sevenzip_exe, "l", "-slt", "-p", "--", str(resolved)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            stdout = BaseEngine._decode_output(proc.stdout or b"")
+            stderr = BaseEngine._decode_output(proc.stderr or b"")
+            if proc.returncode != 0:
+                combined = BaseEngine._strip_archive_path_echo(
+                    stdout + "\n" + stderr, str(resolved)
+                ).lower()
+                if any(
+                    kw in combined
+                    for kw in (
+                        "cannot open encrypted archive",
+                        "can not open encrypted archive",
+                        "wrong password",
+                        "encrypted",
+                    )
+                ):
+                    state = "header"
+                    should_cache = True
+                else:
+                    # 非 0 且未命中加密特征（可能为缺尾卷/瞬时 I/O 错误），不写缓存以防后续补卷命中脏缓存
+                    state = "none"
+                    should_cache = False
+            else:
+                if _7Z_SLT_ENCRYPTED_RE.search(stdout) or _7Z_SLT_METHOD_AES_RE.search(stdout):
+                    state = "content"
+                    smallest_member = SevenZipEngine._parse_slt_smallest_member(stdout)
+                else:
+                    state = "none"
+                should_cache = True
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.debug(f"7z 加密状态探测子进程异常 ({resolved.name}): {exc}")
+            state = _probe_7z_encryption_pure_python(resolved)
+            should_cache = False
+    else:
+        state = _probe_7z_encryption_pure_python(resolved)
+        should_cache = state == "header"
+
+    if should_cache:
+        with _7Z_ENC_STATE_LOCK:
+            if (
+                cache_key not in _7Z_ENC_STATE_CACHE
+                and len(_7Z_ENC_STATE_CACHE) >= _7Z_ENC_STATE_CACHE_MAX
+            ):
+                oldest_key = next(iter(_7Z_ENC_STATE_CACHE))
+                _7Z_ENC_STATE_CACHE.pop(oldest_key, None)
+                _7Z_SMALLEST_MEMBER_CACHE.pop(oldest_key, None)
+            _7Z_ENC_STATE_CACHE[cache_key] = state
+            if state == "content" and smallest_member:
+                _7Z_SMALLEST_MEMBER_CACHE[cache_key] = smallest_member
+            else:
+                _7Z_SMALLEST_MEMBER_CACHE.pop(cache_key, None)
+    return state
+
+
+def _get_cached_7z_smallest_member(archive_path: Path | str) -> Optional[str]:
+    """获取 _get_7z_encryption_state 缓存的最小已加密成员路径（零额外子进程开销）。"""
+    try:
+        resolved = Path(archive_path).resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    cache_key = (os.path.normcase(str(resolved)), st.st_size, st.st_mtime_ns)
+    with _7Z_ENC_STATE_LOCK:
+        return _7Z_SMALLEST_MEMBER_CACHE.get(cache_key)
+
+
+def _is_encrypted_7z(archive_path: Path | str) -> bool:
+    """判断文件是否为加密 7z 归档（含内容加密与头加密）。"""
+    return _get_7z_encryption_state(archive_path) != "none"
+
+
+def _test_7z_header_password(
+    archive_path: Path | str,
+    password: Optional[str],
+    timeout: int = 30,
+) -> Optional[bool]:
+    """
+    使用内置/系统 7z.exe 验证加密头 7z 密码：
+    - rc == 0 → True
+    - 非 0 退出（密码错误/加密拒绝/超时）→ False
+    - 未找到 7z.exe → None
+    """
+    sevenzip_exe = _find_sevenzip_cli()
+    if not sevenzip_exe:
+        return None
+    try:
+        resolved = str(Path(archive_path).resolve())
+    except OSError:
+        resolved = str(archive_path)
+    pwd_flag = f"-p{password}" if password else "-p"
+    cmd = [sevenzip_exe, "l", "-slt", pwd_flag, "--", resolved]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.debug(f"7z 加密头验密子进程异常 ({resolved}): {exc}")
+        return False
+    return proc.returncode == 0
+
+
+def _test_7z_content_password(
+    archive_path: Path | str,
+    password: Optional[str],
+    timeout: int = 30,
+) -> Optional[bool]:
+    """
+    使用内置/系统 7z.exe 精准验证内容加密 7z (-mhe=off，含 -mx=0 Store 模式) 密码：
+    - 若已缓存最小已加密成员，优先定向执行 `7z t -y -p<pwd> -- <archive> <member>`，
+      遇到非密码错误时平滑降级整包 `7z t`；
+    - rc == 0 → True；命中密码/加密错误 → False；未找到 7z.exe 或子进程异常 → None（允许调用方回退 WinRAR t）；
+    - 确认为非密码类坏包错误 → 抛出 ExtractionFailedError。
+    """
+    sevenzip_exe = _find_sevenzip_cli()
+    if not sevenzip_exe:
+        return None
+    try:
+        resolved_path = Path(archive_path).resolve()
+        resolved = str(resolved_path)
+    except OSError:
+        resolved_path = Path(archive_path)
+        resolved = str(archive_path)
+
+    smallest_member = _get_cached_7z_smallest_member(resolved_path)
+    pwd_flag = f"-p{password}" if password else "-p"
+    base_cmd = [sevenzip_exe, "t", "-y", pwd_flag, "--", resolved]
+
+    def _run_t(cmd: list[str]) -> Optional[subprocess.CompletedProcess]:
+        try:
+            return subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.debug(f"7z 内容加密验密子进程异常 ({resolved}): {exc}")
+            return None
+
+    if smallest_member:
+        proc = _run_t(base_cmd + [smallest_member])
+        if proc is None:
+            return None
+        if proc.returncode == 0:
+            return True
+        stdout = BaseEngine._decode_output(proc.stdout or b"")
+        stderr = BaseEngine._decode_output(proc.stderr or b"")
+        combined = (stdout + "\n" + stderr).lower()
+        if SevenZipEngine._is_password_error(combined, resolved):
+            return False
+        proc = _run_t(base_cmd)
+        if proc is None:
+            return None
+    else:
+        proc = _run_t(base_cmd)
+        if proc is None:
+            return None
+
+    if proc.returncode == 0:
+        return True
+    stdout = BaseEngine._decode_output(proc.stdout or b"")
+    stderr = BaseEngine._decode_output(proc.stderr or b"")
+    combined = (stdout + "\n" + stderr).lower()
+    if SevenZipEngine._is_password_error(combined, resolved):
+        return False
+    raise ExtractionFailedError(
+        resolved, proc.returncode, stderr or stdout or f"7-Zip exit code {proc.returncode}"
+    )
 
 
 class BaseEngine:
@@ -253,6 +628,17 @@ class BaseEngine:
     def supports_repair_for(self, archive: str | Path) -> bool:
         """当前引擎是否支持对目标归档执行独立修复提取（默认 True 以兼容旧版 Mock 引擎）。"""
         return True
+
+    @staticmethod
+    def _has_any_regular_file(root: Path) -> bool:
+        """递归检查目录内是否存在至少一个常规文件（忽略仅建出空子目录的假产出）。"""
+        try:
+            for _dirpath, _dirnames, filenames in os.walk(root):
+                if filenames:
+                    return True
+        except OSError:
+            return False
+        return False
 
     @staticmethod
     def _is_embedded_polyglot(archive_path: Path) -> bool:
@@ -380,6 +766,8 @@ class BaseEngine:
         on_progress: Optional[Callable[[int], None]] = None,
         monitor_dest: Optional[Path] = None,
         archive_size: int = 0,
+        early_abort_repeat_token: Optional[str] = None,
+        early_abort_repeat_threshold: int = 8,
     ) -> subprocess.CompletedProcess:
         logger.debug(f"执行命令: {cmd}")
         if task_id:
@@ -411,6 +799,10 @@ class BaseEngine:
         progress_lock = threading.Lock()
         has_stdout_progress = False
         last_reported_pct = -1
+        early_needle = (early_abort_repeat_token or "").lower()
+        early_threshold = max(1, int(early_abort_repeat_threshold))
+        repeat_hits = 0
+        early_aborted = False
 
         def _emit_stream_pct(val: int) -> None:
             nonlocal has_stdout_progress, last_reported_pct
@@ -428,13 +820,42 @@ class BaseEngine:
                     logger.debug(f"进度回调异常: {cb_err}")
 
         def _reader(stream, raw_buf: list[bytes]) -> None:
+            nonlocal repeat_hits, early_aborted
             pending = ""
+            repeat_tail = ""
             try:
                 while True:
                     chunk = stream.read(4096)
                     if not chunk:
                         break
                     raw_buf.append(chunk)
+                    if early_needle:
+                        low_buf = repeat_tail + chunk.decode("latin-1", errors="ignore").lower()
+                        hits = low_buf.count(early_needle)
+                        if hits > 0:
+                            last_pos = low_buf.rfind(early_needle)
+                            after_last = low_buf[last_pos + len(early_needle):]
+                            repeat_tail = after_last[-(len(early_needle) - 1):] if len(early_needle) > 1 else ""
+                            trigger_abort = False
+                            with progress_lock:
+                                repeat_hits += hits
+                                if not early_aborted and repeat_hits >= early_threshold:
+                                    early_aborted = True
+                                    trigger_abort = True
+                            if trigger_abort:
+                                logger.debug(
+                                    f"检测到引擎重复刷屏 ({early_needle!r} x{repeat_hits})，提前终止子进程"
+                                )
+                                try:
+                                    proc.terminate()
+                                except Exception:
+                                    try:
+                                        proc.kill()
+                                    except Exception:
+                                        pass
+                                break
+                        elif len(early_needle) > 1:
+                            repeat_tail = low_buf[-(len(early_needle) - 1):]
                     if on_progress is not None:
                         # 百分比由纯 ASCII 数字和 % 构成，latin-1 零失败解析且避免多字节截断问题
                         text = pending + chunk.decode("latin-1", errors="ignore")
@@ -554,6 +975,9 @@ class BaseEngine:
             if task_id and self.is_aborted(task_id):
                 raise ExtractionAbortedError(task_id, "任务已被用户中止")
 
+            if early_aborted and retcode == 0:
+                retcode = 1
+
             return subprocess.CompletedProcess(cmd, retcode, stdout, stderr)
         except subprocess.TimeoutExpired:
             try:
@@ -596,6 +1020,57 @@ class BaseEngine:
                 with self._lock:
                     self._active_processes.pop(task_id, None)
 
+    _ECHO_LINE_RE = re.compile(
+        r"(?im)^\s*(?:(?:extracting|testing|listing)\s+archive\s*:|"
+        r"scanning\s+the\s+drive\s+for\s+archives\s*:|"
+        r"\d+[kmgt]?\s+scan\s+).*$"
+    )
+    _BZ_MEMBER_ERR_RE = re.compile(
+        r"(?im)^(\s*error\s*-\s*).+?(\s*\([^()\r\n]+\)\s*)$"
+    )
+
+    @staticmethod
+    def _strip_archive_path_echo(text: str, archive_str: str) -> str:
+        """
+        清除引擎输出中的归档路径/文件名回显（含 7z -bsp1 的 `0M Scan ...` 长路径截断进度行
+        以及 Bandizip `Error - <member> (<reason>)` 中的成员名部分），
+        避免路径或内部成员名自带的「无密码」「密码」「encrypted」等字符污染密码异常关键词分类，
+        同时完整保留冒号/括号内的真实错误消息。
+        """
+        if not text:
+            return ""
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        cleaned = BaseEngine._ECHO_LINE_RE.sub("", normalized)
+        cleaned = BaseEngine._BZ_MEMBER_ERR_RE.sub(r"\1\2", cleaned)
+        raw = str(archive_str or "").strip()
+        if not raw:
+            return cleaned
+
+        candidates: list[str] = [raw]
+        norm = os.path.normpath(raw)
+        candidates.append(norm)
+        for item in (raw, norm):
+            candidates.append(item.replace("\\", "/"))
+            candidates.append(item.replace("/", "\\"))
+
+        p = Path(raw)
+        parent_str = str(p.parent)
+        if (
+            parent_str
+            and len(parent_str) > 3
+            and parent_str not in (".", "\\", "/")
+            and ("\\" in parent_str or "/" in parent_str)
+        ):
+            candidates.append(parent_str)
+            candidates.append(parent_str.replace("\\", "/"))
+            candidates.append(parent_str.replace("/", "\\"))
+        if p.name and "." in p.name and len(p.name) >= 4:
+            candidates.append(p.name)
+
+        for cand in sorted({c for c in candidates if c}, key=len, reverse=True):
+            cleaned = re.sub(re.escape(cand), "", cleaned, flags=re.IGNORECASE)
+        return cleaned
+
     @staticmethod
     def _classify_result(
         result: subprocess.CompletedProcess,
@@ -611,7 +1086,11 @@ class BaseEngine:
         2. 需要密码但未提供 → PasswordRequiredError（触发密码弹窗）
         3. 文件损坏/格式错误 → ExtractionFailedError（允许 Fallback）
         """
-        combined = (result.stdout + result.stderr).lower()
+        sanitized = BaseEngine._strip_archive_path_echo(
+            (result.stdout or "") + "\n" + (result.stderr or ""),
+            archive_str,
+        )
+        combined = sanitized.lower().replace("无密码", "").replace("no password needed", "")
 
         # --- 第一优先级：密码错误关键词 ---
         wrong_pwd_kw = [
@@ -622,10 +1101,12 @@ class BaseEngine:
         if any(kw in combined for kw in wrong_pwd_kw):
             raise WrongPasswordError(archive_str, password_used, result.stderr or result.stdout)
 
-        # --- 第二优先级：需要密码关键词 ---
+        # --- 第二优先级：需要密码关键词（严格限定明确错误短语，防止未加密包内部成员名误报）---
         need_pwd_kw = [
-            "password", "encrypted", "密码", "加密",
-            "no password", "missing password",
+            "password required", "password is needed", "enter password",
+            "invalid password", "no password", "missing password",
+            "encrypted archive", "encrypted file", "encrypted header",
+            "需要密码", "请输入密码", "输入密码", "已加密",
         ]
         is_encrypted = any(kw in combined for kw in need_pwd_kw)
 
@@ -692,6 +1173,37 @@ class BandizipEngine(BaseEngine):
         candidates.sort(key=lambda item: (item[0] == 0, item[0]))
         return candidates[0][1]
 
+    @staticmethod
+    def _classify_bandizip_result(
+        result: subprocess.CompletedProcess,
+        archive_str: str,
+        pw_provided: bool,
+        password_used: str = "",
+    ) -> None:
+        """
+        Bandizip 退出结果分类：
+        - 优先复用 BaseEngine._classify_result 文本关键词分类；
+        - 当老版 Bandizip (如 6.x bc.exe) 返回非 0 且无密码关键词
+          （如仅输出 `err at SetOperationResult() - 2 `）时，若目标确认为加密 7z，
+          则精准分流为 WrongPasswordError / PasswordRequiredError；
+        - 未加密真损坏 7z 仍原样抛出 ExtractionFailedError，严守不盲跑密码库红线。
+        """
+        try:
+            BaseEngine._classify_result(result, archive_str, pw_provided, password_used)
+        except ExtractionFailedError:
+            is_pwd_code = result.returncode in (14, 15)
+            if (
+                is_pwd_code
+                or _is_encrypted_7z(archive_str)
+                or _is_encrypted_zip(archive_str)
+                or _is_header_encrypted_rar(archive_str)
+            ):
+                detail = result.stderr or result.stdout or f"Bandizip exit code {result.returncode}"
+                if pw_provided:
+                    raise WrongPasswordError(archive_str, password_used, detail)
+                raise PasswordRequiredError(archive_str, detail)
+            raise
+
     def _probe_archive_for_test(
         self,
         archive_path: Path,
@@ -711,15 +1223,24 @@ class BandizipEngine(BaseEngine):
 
         archive_str = str(archive_path)
         cmd = [str(self.exe_path), "l", "-p:", archive_str]
-        result = self._run_command(cmd, timeout=min(timeout, 30), task_id=task_id)
+        result = self._run_command(
+            cmd,
+            timeout=min(timeout, 30),
+            task_id=task_id,
+            early_abort_repeat_token="enter password:",
+        )
 
         if result.returncode != 0:
             try:
-                self._classify_result(
-                    result, archive_str, password_was_provided=False, password_used=""
+                self._classify_bandizip_result(
+                    result, archive_str, pw_provided=False, password_used=""
                 )
             except (PasswordRequiredError, WrongPasswordError):
-                probed = (None, True)
+                # 仅内容加密 (-mhe=off) 的 7z 与标准加密 ZIP 头部均未加密，避免误判 header_encrypted 后走 l 漏检内容密
+                if _get_7z_encryption_state(archive_path) == "content" or _is_encrypted_zip(archive_path):
+                    probed = (None, False)
+                else:
+                    probed = (None, True)
                 self._set_cached_probe(cache_key, probed)
                 return probed
             except ExtractionFailedError:
@@ -744,7 +1265,12 @@ class BandizipEngine(BaseEngine):
         # 若空密码即返回 0 说明该成员为明文（如混合加密包里的明文说明.txt），回退整包 bz t 防假阳性
         if smallest:
             empty_probe_cmd = [str(self.exe_path), "t", "-y", "-p:", archive_str, smallest]
-            empty_res = self._run_command(empty_probe_cmd, timeout=min(timeout, 30), task_id=task_id)
+            empty_res = self._run_command(
+                empty_probe_cmd,
+                timeout=min(timeout, 30),
+                task_id=task_id,
+                early_abort_repeat_token="enter password:",
+            )
             if empty_res.returncode == 0:
                 logger.debug(
                     f"Bandizip 最小成员 ({smallest}) 空密码探针通过（明文未加密），回退整包 t 验证"
@@ -752,8 +1278,8 @@ class BandizipEngine(BaseEngine):
                 smallest = None
             else:
                 try:
-                    self._classify_result(
-                        empty_res, archive_str, password_was_provided=False, password_used=""
+                    self._classify_bandizip_result(
+                        empty_res, archive_str, pw_provided=False, password_used=""
                     )
                 except (PasswordRequiredError, WrongPasswordError):
                     # 确认为加密成员，保留定向快速验密
@@ -789,11 +1315,16 @@ class BandizipEngine(BaseEngine):
 
         if header_encrypted:
             cmd = [str(self.exe_path), "l", pwd_flag, archive_str]
-            result = self._run_command(cmd, timeout=timeout, task_id=task_id)
+            result = self._run_command(
+                cmd,
+                timeout=timeout,
+                task_id=task_id,
+                early_abort_repeat_token="enter password:",
+            )
             if result.returncode == 0:
                 return True
             try:
-                self._classify_result(result, archive_str, pw_provided, password or "")
+                self._classify_bandizip_result(result, archive_str, pw_provided, password or "")
             except (WrongPasswordError, PasswordRequiredError):
                 return False
             except ExtractionFailedError:
@@ -807,22 +1338,32 @@ class BandizipEngine(BaseEngine):
         base_cmd = [str(self.exe_path), "t", "-y", pwd_flag, archive_str]
         if smallest_member and not smallest_member.startswith(("-", "@")):
             targeted_cmd = base_cmd + [smallest_member]
-            result = self._run_command(targeted_cmd, timeout=timeout, task_id=task_id)
+            result = self._run_command(
+                targeted_cmd,
+                timeout=timeout,
+                task_id=task_id,
+                early_abort_repeat_token="enter password:",
+            )
             if result.returncode == 0:
                 return True
             try:
-                self._classify_result(result, archive_str, pw_provided, password or "")
+                self._classify_bandizip_result(result, archive_str, pw_provided, password or "")
             except (WrongPasswordError, PasswordRequiredError):
                 return False
             except ExtractionFailedError:
                 logger.debug(
                     f"Bandizip 定向成员验密返回非密码错误 ({smallest_member})，降级执行整包 t 验证"
                 )
-                fallback_res = self._run_command(base_cmd, timeout=timeout, task_id=task_id)
+                fallback_res = self._run_command(
+                    base_cmd,
+                    timeout=timeout,
+                    task_id=task_id,
+                    early_abort_repeat_token="enter password:",
+                )
                 if fallback_res.returncode == 0:
                     return True
                 try:
-                    self._classify_result(
+                    self._classify_bandizip_result(
                         fallback_res, archive_str, pw_provided, password or ""
                     )
                 except (WrongPasswordError, PasswordRequiredError):
@@ -830,11 +1371,16 @@ class BandizipEngine(BaseEngine):
                 return False
             return False
 
-        result = self._run_command(base_cmd, timeout=timeout, task_id=task_id)
+        result = self._run_command(
+            base_cmd,
+            timeout=timeout,
+            task_id=task_id,
+            early_abort_repeat_token="enter password:",
+        )
         if result.returncode == 0:
             return True
         try:
-            self._classify_result(result, archive_str, pw_provided, password or "")
+            self._classify_bandizip_result(result, archive_str, pw_provided, password or "")
         except (WrongPasswordError, PasswordRequiredError):
             return False
         return False
@@ -855,14 +1401,14 @@ class BandizipEngine(BaseEngine):
         os.makedirs(dest_str, exist_ok=True)
 
         # 铁律二：纯 List 传参
+        pw_provided = bool(password)
+        pwd_flag = "-p:" + password if password else "-p:"
         cmd = [
             self.exe_path, "x",
             "-o:" + dest_str, "-y",
+            pwd_flag,
             archive_str,
         ]
-        pw_provided = bool(password)
-        if password:
-            cmd.insert(-1, "-p:" + password)
 
         archive_size = self._safe_file_size(archive_path)
         result = self._run_command(
@@ -872,10 +1418,11 @@ class BandizipEngine(BaseEngine):
             on_progress=on_progress,
             monitor_dest=dest_path,
             archive_size=archive_size,
+            early_abort_repeat_token="enter password:",
         )
 
         if result.returncode != 0:
-            self._classify_result(result, archive_str, pw_provided, password or "")
+            self._classify_bandizip_result(result, archive_str, pw_provided, password or "")
 
         if on_progress is not None:
             try:
@@ -885,6 +1432,10 @@ class BandizipEngine(BaseEngine):
 
         logger.info(f"Bandizip 解压完成: {archive_str} → {dest_str}")
         return dest_path
+
+    def supports_repair_for(self, archive: str | Path) -> bool:
+        """Bandizip 无独立归档修复子命令，避免在链 ③ 对已失败归档重复执行相同 x 命令。"""
+        return False
 
     def repair_extract(
         self,
@@ -901,14 +1452,14 @@ class BandizipEngine(BaseEngine):
         dest_str = str(dest_path)
         os.makedirs(dest_str, exist_ok=True)
 
+        pw_provided = bool(password)
+        pwd_flag = "-p:" + password if password else "-p:"
         cmd = [
             self.exe_path, "x",
             "-o:" + dest_str, "-y", "-aoa",
+            pwd_flag,
             archive_str,
         ]
-        pw_provided = bool(password)
-        if password:
-            cmd.insert(-1, "-p:" + password)
 
         archive_size = self._safe_file_size(archive_path)
         result = self._run_command(
@@ -918,10 +1469,11 @@ class BandizipEngine(BaseEngine):
             on_progress=on_progress,
             monitor_dest=dest_path,
             archive_size=archive_size,
+            early_abort_repeat_token="enter password:",
         )
 
         if result.returncode != 0:
-            self._classify_result(result, archive_str, pw_provided, password or "")
+            self._classify_bandizip_result(result, archive_str, pw_provided, password or "")
 
         if on_progress is not None:
             try:
@@ -1077,6 +1629,17 @@ class WinRAREngine(BaseEngine):
 
         archive_str = str(archive_path)
         exe, use_unrar = self._select_cli_exe(archive_path)
+        if not use_unrar:
+            sz_state = _get_7z_encryption_state(archive_path)
+            if sz_state == "header":
+                probed = (None, True)
+                self._set_cached_probe(cache_key, probed)
+                return probed
+            # GUI 版 WinRAR.exe 对非 RAR 归档执行 lt 极易触发 10s 超时挂死，直接跳过并走整包 t
+            probed = (None, False)
+            self._set_cached_probe(cache_key, probed)
+            return probed
+
         cmd = self._build_cli_cmd(exe, use_unrar, "lt", ["-p-", archive_str])
 
         try:
@@ -1142,8 +1705,13 @@ class WinRAREngine(BaseEngine):
         )
 
         exe, use_unrar = self._select_cli_exe(archive_path)
+        sz_state = _get_7z_encryption_state(archive_path) if not use_unrar else "none"
 
         if header_encrypted:
+            if sz_state == "header":
+                # WinRAR t/lb 无法可靠验证加密头 7z（错密也会返回 rc=0 或卡住），交由内置 7z.exe 验密
+                checked = _test_7z_header_password(archive_path, password, timeout=timeout)
+                return bool(checked) if checked is not None else False
             cmd = self._build_cli_cmd(exe, use_unrar, "lb", [pwd_flag, archive_str])
             result = self._run_command(cmd, timeout=timeout, task_id=task_id)
             if result.returncode in (0, 1):
@@ -1154,12 +1722,22 @@ class WinRAREngine(BaseEngine):
                 return False
             return False
 
+        if sz_state == "content":
+            # 实机验证：WinRAR t 对 -mhe=off -mx=0 (Store) 加密 7z 错密也会返回 rc=0 假阳性；
+            # 优先复用内置/系统 7z.exe 定向精准验密，无 7z.exe 时平滑回退 WinRAR t。
+            checked = _test_7z_content_password(archive_path, password, timeout=timeout)
+            if checked is not None:
+                return checked
+
         base_cmd = self._build_cli_cmd(exe, use_unrar, "t", ["-y", pwd_flag, archive_str])
         is_enc_zip = _is_encrypted_zip(archive_path)
+        is_enc_7z = sz_state != "none"
+        is_enc_rar_hdr = _is_header_encrypted_rar(archive_path)
+        allow_rc1 = not is_enc_zip and not is_enc_7z and not is_enc_rar_hdr
         if smallest_member and not smallest_member.startswith(("-", "@")):
             targeted_cmd = base_cmd + [smallest_member]
             result = self._run_command(targeted_cmd, timeout=timeout, task_id=task_id)
-            if result.returncode == 0 or (result.returncode == 1 and not is_enc_zip):
+            if result.returncode == 0 or (result.returncode == 1 and allow_rc1):
                 return True
             try:
                 self._classify_exit_code(result, archive_str, pw_provided, password or "")
@@ -1170,7 +1748,7 @@ class WinRAREngine(BaseEngine):
                     f"WinRAR 定向成员验密返回非密码错误 ({smallest_member})，降级执行整包 t 验证"
                 )
                 fallback_res = self._run_command(base_cmd, timeout=timeout, task_id=task_id)
-                if fallback_res.returncode == 0 or (fallback_res.returncode == 1 and not is_enc_zip):
+                if fallback_res.returncode == 0 or (fallback_res.returncode == 1 and allow_rc1):
                     return True
                 try:
                     self._classify_exit_code(
@@ -1182,7 +1760,7 @@ class WinRAREngine(BaseEngine):
             return False
 
         result = self._run_command(base_cmd, timeout=timeout, task_id=task_id)
-        if result.returncode == 0 or (result.returncode == 1 and not is_enc_zip):
+        if result.returncode == 0 or (result.returncode == 1 and allow_rc1):
             return True
         try:
             self._classify_exit_code(result, archive_str, pw_provided, password or "")
@@ -1192,7 +1770,9 @@ class WinRAREngine(BaseEngine):
 
     @staticmethod
     def _is_rar_archive(archive_path: Path) -> bool:
-        """检测是否为 RAR 格式（后缀 .rar 或前 7 字节匹配 Rar!\\x1a\\x07）。"""
+        """检测是否为 RAR 格式（后缀 .rar 或前 7 字节匹配 Rar!\\x1a\\x07；排除 .rar.001 等数字字节切分卷）。"""
+        if _NUMERIC_SPLIT_RE.search(archive_path.name):
+            return False
         if archive_path.suffix.lower() == ".rar":
             return True
         try:
@@ -1226,6 +1806,10 @@ class WinRAREngine(BaseEngine):
         archive_str = str(archive_path)
         dest_str = str(dest_path)
         os.makedirs(dest_str, exist_ok=True)
+        try:
+            dest_was_empty = not any(dest_path.iterdir())
+        except OSError:
+            dest_was_empty = False
 
         pw_provided = bool(password)
         pwd_flag = f"-p{password}" if password else "-p-"
@@ -1260,6 +1844,59 @@ class WinRAREngine(BaseEngine):
 
         if result.returncode != 0:
             self._classify_exit_code(result, archive_str, pw_provided, password or "")
+
+        sz_state = _get_7z_encryption_state(archive_path) if result.returncode in (0, 1) else "none"
+        # 纯 .001 字节切分卷（非 .7z.001）在 WinRAR 下第一层仅执行无密合卷产出同名无后缀文件（交由嵌套层解密），
+        # 此时不误触发外层加密 7z 拦截
+        is_plain_split_merged = (
+            bool(_NUMERIC_SPLIT_RE.search(archive_path.name))
+            and not bool(re.search(r"\.7z\.\d+$", archive_path.name, re.IGNORECASE))
+            and (dest_path / archive_path.stem).is_file()
+        )
+        if sz_state in ("content", "header") and not is_plain_split_merged:
+            if not pw_provided:
+                raise PasswordRequiredError(
+                    archive_str,
+                    f"WinRAR exit code {result.returncode}: 加密 7z 归档需要密码",
+                )
+            if dest_was_empty and not self._has_any_regular_file(dest_path):
+                raise WrongPasswordError(
+                    archive_str,
+                    password or "",
+                    f"WinRAR exit code {result.returncode} (无有效文件产出): 加密 7z 归档密码错误",
+                )
+            if sz_state == "content":
+                smallest_member = _get_cached_7z_smallest_member(archive_path)
+                member_extracted = False
+                if smallest_member:
+                    norm_parts = [
+                        part
+                        for part in smallest_member.replace("\\", "/").lstrip("/").split("/")
+                        if part and part not in (".", "..")
+                    ]
+                    if norm_parts:
+                        candidate = dest_path.joinpath(*norm_parts)
+                        try:
+                            member_extracted = candidate.is_file() and candidate.stat().st_size > 0
+                        except OSError:
+                            member_extracted = False
+                if not member_extracted:
+                    checked = _test_7z_content_password(
+                        archive_path, password, timeout=min(timeout, 60)
+                    )
+                    if checked is False:
+                        raise WrongPasswordError(
+                            archive_str,
+                            password or "",
+                            f"WinRAR exit code {result.returncode} (加密成员未有效落盘): 加密 7z 归档密码错误",
+                        )
+        elif dest_was_empty and not self._has_any_regular_file(dest_path):
+            if self._is_embedded_polyglot(archive_path):
+                raise ExtractionFailedError(
+                    archive_str,
+                    result.returncode,
+                    "WinRAR 偏移图种空产出，需降级切片剥离",
+                )
 
         if on_progress is not None:
             try:
@@ -1302,6 +1939,17 @@ class WinRAREngine(BaseEngine):
             raise PasswordRequiredError(
                 archive_str,
                 f"WinRAR exit code {code}: 加密 ZIP 归档需要密码 | {result.stderr or result.stdout or ''}",
+            )
+        if code in (3, 10) and _is_encrypted_7z(archive_str):
+            if pw_provided:
+                raise WrongPasswordError(
+                    archive_str,
+                    password_used,
+                    f"WinRAR exit code {code}: 加密 7z 归档密码错误 | {result.stderr or result.stdout or ''}",
+                )
+            raise PasswordRequiredError(
+                archive_str,
+                f"WinRAR exit code {code}: 加密 7z 归档需要密码 | {result.stderr or result.stdout or ''}",
             )
         if code == 1:
             logger.warning(
@@ -1465,11 +2113,12 @@ class SevenZipEngine(BaseEngine):
     )
 
     @classmethod
-    def _is_password_error(cls, combined: str) -> bool:
-        """判断 7-Zip 输出文本是否命中密码错误/加密需要密码特征。"""
-        if any(kw in combined for kw in cls._7Z_PASSWORD_KEYWORDS):
+    def _is_password_error(cls, combined: str, archive_str: str = "") -> bool:
+        """判断 7-Zip 输出文本是否命中密码错误/加密需要密码特征（自动剥离路径回显防误报）。"""
+        cleaned = BaseEngine._strip_archive_path_echo(combined, archive_str).lower()
+        if any(kw in cleaned for kw in cls._7Z_PASSWORD_KEYWORDS):
             return True
-        if "headers error" in combined and ("encrypted" in combined or "password" in combined):
+        if "headers error" in cleaned and ("encrypted" in cleaned or "password" in cleaned):
             return True
         return False
 
@@ -1498,7 +2147,7 @@ class SevenZipEngine(BaseEngine):
         - 其余非零退出：抛 ExtractionFailedError。
         """
         combined = (result.stdout + "\n" + result.stderr).lower()
-        if cls._is_password_error(combined):
+        if cls._is_password_error(combined, archive_str):
             detail = result.stderr or result.stdout
             if pw_provided:
                 raise WrongPasswordError(archive_str, password_used, detail)
@@ -1518,7 +2167,15 @@ class SevenZipEngine(BaseEngine):
             from core.sandbox import detect_embedded_archive
             emb_ext, emb_offset = detect_embedded_archive(archive_path)
             if emb_ext is not None and emb_offset > 0:
-                t_name = cls._7Z_TYPE_MAP.get(emb_ext.lower())
+                ext_lower = emb_ext.lower()
+                if ext_lower == ".rar":
+                    with open(archive_path, "rb") as f:
+                        f.seek(emb_offset)
+                        header = f.read(8)
+                    if header == b"Rar!\x1a\x07\x01\x00":
+                        return "-trar5"
+                    return "-trar"
+                t_name = cls._7Z_TYPE_MAP.get(ext_lower)
                 if t_name:
                     return f"-t{t_name}"
         except Exception as e:
@@ -1664,15 +2321,15 @@ class SevenZipEngine(BaseEngine):
 
         archive_str = str(archive_path)
         exe_to_use, using_bundled_lz4_zst = self._resolve_exe_for_archive(archive_path)
-        cmd = [exe_to_use, "l", "-slt", "-p", archive_str]
+        cmd = [exe_to_use, "l", "-slt", "-p", "--", archive_str]
         result = self._run_command(cmd, timeout=min(timeout, 30), task_id=task_id)
 
         if result.returncode != 0:
             combined = (result.stdout + "\n" + result.stderr).lower()
-            if not self._is_password_error(combined) and self._is_not_archive_error(combined):
+            if self._is_not_archive_error(combined) or self._is_password_error(combined, archive_str):
                 type_flag = self._detect_polyglot_type_flag(archive_path)
                 if type_flag:
-                    retry_cmd = [exe_to_use, "l", "-slt", type_flag, "-p", archive_str]
+                    retry_cmd = [exe_to_use, "l", "-slt", type_flag, "-p", "--", archive_str]
                     result = self._run_command(retry_cmd, timeout=min(timeout, 30), task_id=task_id)
 
         if result.returncode != 0:
@@ -1718,7 +2375,7 @@ class SevenZipEngine(BaseEngine):
             res = self._run_command(cmd, timeout=timeout, task_id=task_id)
             if res.returncode != 0:
                 combined = (res.stdout + "\n" + res.stderr).lower()
-                if not self._is_password_error(combined) and self._is_not_archive_error(combined):
+                if self._is_not_archive_error(combined) or self._is_password_error(combined, archive_str):
                     type_flag = self._detect_polyglot_type_flag(archive_path)
                     if type_flag:
                         retry_cmd = list(cmd)
@@ -1800,6 +2457,7 @@ class SevenZipEngine(BaseEngine):
             "-bsp1",
             pwd_flag,
             f"-o{dest_str}",
+            "--",
             archive_str,
         ]
 
@@ -1813,10 +2471,10 @@ class SevenZipEngine(BaseEngine):
             archive_size=archive_size,
         )
 
-        # 图种/偏移复合包兼容：若重命名后的扩展名导致 7z offset-0 打开失败，自动附加 -t<type> 重试
+        # 图种/偏移复合包兼容：若重命名后的扩展名导致 7z offset-0 打开失败（含 RAR5 -hp 图种误报加密错），自动附加 -t<type> 重试
         if result.returncode != 0:
             combined = (result.stdout + "\n" + result.stderr).lower()
-            if not self._is_password_error(combined) and self._is_not_archive_error(combined):
+            if self._is_not_archive_error(combined) or self._is_password_error(combined, archive_str):
                 type_flag = self._detect_polyglot_type_flag(archive_path)
                 if type_flag:
                     retry_cmd = [
@@ -1827,6 +2485,7 @@ class SevenZipEngine(BaseEngine):
                         type_flag,
                         pwd_flag,
                         f"-o{dest_str}",
+                        "--",
                         archive_str,
                     ]
                     logger.info(
@@ -1844,19 +2503,19 @@ class SevenZipEngine(BaseEngine):
         if result.returncode == 1:
             combined = (result.stdout + "\n" + result.stderr).lower()
             has_output = dest_path.exists() and any(dest_path.iterdir())
-            if has_output and not self._is_password_error(combined):
+            if has_output and not self._is_password_error(combined, archive_str):
                 logger.warning(
                     "7-Zip 非致命警告 (exit=1，已产出有效文件): %s | %s",
                     archive_str,
                     (result.stderr or result.stdout or "")[:200],
                 )
-            elif using_bundled_lz4_zst and not self._is_password_error(combined):
+            elif using_bundled_lz4_zst and not self._is_password_error(combined, archive_str):
                 self._raise_lz4_zst_unsupported(archive_str, result.returncode)
             else:
                 self._classify_7z_result(result, archive_str, pw_provided, password or "")
         elif result.returncode != 0:
             combined = (result.stdout + "\n" + result.stderr).lower()
-            if using_bundled_lz4_zst and not self._is_password_error(combined):
+            if using_bundled_lz4_zst and not self._is_password_error(combined, archive_str):
                 self._raise_lz4_zst_unsupported(archive_str, result.returncode)
             self._classify_7z_result(result, archive_str, pw_provided, password or "")
 

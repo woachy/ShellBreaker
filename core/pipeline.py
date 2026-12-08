@@ -790,6 +790,7 @@ class ExtractionPipeline:
             and archive_size > FAST_PRECHECK_MIN_SIZE_BYTES
         )
 
+        fallback_to_extract_loop = False
         if use_fast_precheck:
             self._notify_status(task_id, "", "验证密码", self._engine_name, "")
             matched_pwd: Optional[str] = None
@@ -801,7 +802,15 @@ class ExtractionPipeline:
                     passed = self._engine_test_password(archive_str, pwd, task_id=task_id)
                 except ExtractionAbortedError:
                     raise
-                except ExtractionFailedError:
+                except ExtractionFailedError as e:
+                    if had_password_issue:
+                        logger.warning(
+                            f"[{task_id}] {label} 快速预检遇到非密码错误 ({e})，"
+                            f"但此前已确认需要密码，降级回退常规密码库循环"
+                        )
+                        last_failed_err = e
+                        fallback_to_extract_loop = True
+                        break
                     # 损坏包直接上抛，避免继续空试
                     raise
                 except (PasswordRequiredError, WrongPasswordError):
@@ -812,7 +821,7 @@ class ExtractionPipeline:
                     matched_idx = i
                     break
 
-            if matched_pwd is not None:
+            if not fallback_to_extract_loop and matched_pwd is not None:
                 logger.info(f"[{task_id}] {label} 快速预检命中密码，执行一次性真实解压")
                 self._notify_status(task_id, "", "正在提取", self._engine_name, "")
                 self._clean_dest_dir(dest)
@@ -824,12 +833,21 @@ class ExtractionPipeline:
                     return
                 except ExtractionAbortedError:
                     raise
-                except (WrongPasswordError, PasswordRequiredError):
-                    logger.warning(
-                        f"[{task_id}] {label} 快速预检命中密码 #{matched_idx + 1} 后整包提取仍报密码错误"
-                        f"（可能为混合加密或多密码包），清空暂存目录并继续尝试剩余候选密码"
-                    )
-                    had_password_issue = True
+                except (WrongPasswordError, PasswordRequiredError, ExtractionFailedError) as e:
+                    if isinstance(e, ExtractionFailedError) and not had_password_issue:
+                        raise
+                    if isinstance(e, ExtractionFailedError):
+                        last_failed_err = e
+                        logger.warning(
+                            f"[{task_id}] {label} 快速预检命中密码 #{matched_idx + 1} 后整包提取报非密码错误 ({e})，"
+                            f"因已确认需要密码，清空暂存目录并继续尝试剩余候选密码"
+                        )
+                    else:
+                        logger.warning(
+                            f"[{task_id}] {label} 快速预检命中密码 #{matched_idx + 1} 后整包提取仍报密码错误"
+                            f"（可能为混合加密或多密码包），清空暂存目录并继续尝试剩余候选密码"
+                        )
+                        had_password_issue = True
                     self._clean_dest_dir(dest)
                     remaining_pwds = passwords[matched_idx + 1:]
                     if remaining_pwds:
@@ -853,14 +871,12 @@ class ExtractionPipeline:
                             had_password_issue = True
                             self._clean_dest_dir(dest)
                             continue
-                        except ExtractionFailedError as e:
-                            last_failed_err = e
+                        except ExtractionFailedError as e2:
+                            last_failed_err = e2
                             self._clean_dest_dir(dest)
                             continue
-                except ExtractionFailedError:
-                    raise
             # 全部候选密码均未通过快速预检：跳过完整解压循环，直接进入手动输入密码流程
-        else:
+        if not use_fast_precheck or fallback_to_extract_loop:
             # 2b) 遍历 JSON 密码库（真正进入密码尝试阶段，才设为“验证密码”）
             if passwords:
                 self._notify_status(task_id, "", "验证密码", self._engine_name, "")
@@ -1114,13 +1130,19 @@ class ExtractionPipeline:
         if candidate.suffix.lower() in NESTED_ARCHIVE_EXTS:
             return False
 
-        # 5. 后缀检查（.jpg, .png, .mp4, .pdf, .bin 等）
-        if candidate.suffix.lower() not in POTENTIAL_DISGUISE_EXTS:
+        # 5. 后缀检查（.jpg, .png, .mp4, .pdf, .bin 等，以及纯 .001/.002 合卷产出的无后缀文件）
+        candidate_suffix = candidate.suffix.lower()
+        if candidate_suffix not in POTENTIAL_DISGUISE_EXTS and candidate_suffix != "":
             logger.debug(f"[{task_id}] {candidate.name} 后缀不在伪装候选列表中")
             return False
 
-        # 6. 图种/复合伪装偏移嗅探 + 大小阈值检查
+        # 6. 魔数/图种偏移嗅探 + 大小阈值检查
         embedded_ext, embedded_offset = detect_embedded_archive(candidate)
+        if candidate_suffix == "" and embedded_ext is None:
+            # 无后缀文件（如 README / LICENSE）严禁做启发式盲猜，仅允许魔数确认的真实压缩包继续下钻
+            logger.debug(f"[{task_id}] 无后缀文件 {candidate.name} 未命中压缩包魔数，视为终点文件")
+            return False
+        is_confirmed_archive = embedded_ext is not None
         is_confirmed_polyglot = embedded_ext is not None and embedded_offset > 0
 
         val = self._config.get("min_file_size_mb", 50)
@@ -1131,7 +1153,8 @@ class ExtractionPipeline:
         except OSError:
             return False
 
-        if size < min_bytes and not is_confirmed_polyglot:
+        # 魔数确认的真实压缩包（偏移 0 或偏移 > 0 图种）免受 min_file_size_mb 阈值限制；仅纯盲猜试探保留体积门槛
+        if size < min_bytes and not is_confirmed_archive:
             logger.debug(f"[{task_id}] {candidate.name} 大小 ({size}B) 未达伪装阈值 ({min_bytes}B)")
             return False
 

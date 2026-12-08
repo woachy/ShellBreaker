@@ -2,6 +2,34 @@
 
 本文档记录 ShellBreaker 各正式版本的功能新增、优化调整与缺陷修复。
 
+## [1.3.3] - 2026-12-09
+
+### 修复
+- **加密 7z 三态探测与 WinRAR / Bandizip 全链路密码分流 (`core/engine.py`)**：
+  - 新增 7z 归档头与首卷加密三态解析（`_get_7z_encryption_state`），精准区分未加密、仅加密内容（`-mhe=off`）与加密文件名（`-mhe=on`）三种模式，并覆盖 `.7z`、`.7z.001`、7z 风格分卷 `.zip.001` 及字节切分卷 `.rar.001`（`_is_rar_archive` 排除 `.rar.001` 避免误派发 `UnRAR.exe`，`_is_encrypted_zip` 兼容分卷探测）；
+  - 修复 WinRAR 解压加密 7z 时 `-mhe=off` 返回 `exit=3`、`-mhe=on` 与 `-mx=0` Store 静默返回 `exit=0/1`（含空子目录及混合明文/加密成员包）被误判为「文件损坏」或静默漏解加密文件的问题，通过 `_has_any_regular_file` 与成员落盘 / 7z 复核守卫确保正确触发密码库验证；
+  - 统一 `_classify_bandizip_result` 分流逻辑，修复旧版 Bandizip 6.x（`bc.exe` 加密 7z 仅输出 `err at SetOperationResult() - 2`）及 `bz 7.06`（RAR5 `-hp` 错密返回 `rc=2 + 0xa0000003`）被误判为损坏包跳过密码库的问题。
+- **混合 Store 7z 与纯数字无后缀分卷合卷后解密 (`core/engine.py` & `core/pipeline.py`)**：
+  - 修复同时包含明文与加密成员的 7z / ZIP 混合包在 WinRAR 下静默遗漏加密成员的问题；
+  - 修复纯数字分卷（如 `.001` / `.002`）合并出无后缀加密孤儿文件后直接交付未解密产物的问题，管线现可对无后缀孤儿包执行魔数识别并继续走密码库解密，且嵌套层已通过魔数确认归档格式的伪装文件不再被 `min_file_size_mb` 体积阈值误拦截跳过。
+- **7-Zip RAR5 偏移图种探测与命令行开关防注入 (`core/engine.py`)**：
+  - 修复 7-Zip 解压偏移 `> 0` 的内嵌加密 RAR5 图片图种时需显式指定 `-trar5` 才能正确识别的问题（在加密报错与非归档报错分支均允许按探测类型附加 `-t` 参数重试）；
+  - 7-Zip 命令行参数统一补充 `"--"` 开关终止符，防止路径或文件名以 `-` / `@` 开头引起参数解析歧义。
+- **路径与内部成员名回显清洗防误判 (`core/engine.py`)**：
+  - `BaseEngine._classify_result` 与 `SevenZipEngine._is_password_error` 统一先经 `_strip_archive_path_echo`（含 Bandizip 成员错误行清洗）剔除归档路径、父目录名与内部成员名回显，修复未加密损坏包因文件名/目录/成员包含「无密码」「密码」「encrypted」等关键词在 Bandizip / 7-Zip 下误判加密并弹出密码框的问题。
+- **单任务引擎与输出目录覆写重试继承 (`ui/main_window.py`)**：
+  - 修复对单个任务右键切换解压引擎或单独指定输出目录后，点击「重试失败」、「重新解压」或从任务详情弹窗触发重试时未继承单任务覆写配置、静默回退至默认引擎/默认目录的问题。
+- **分卷完整性校验补齐 (`core/sandbox.py`)**：
+  - 完善 `check_volume_completeness` 校验逻辑，补齐 `.z01` 缺失主卷 `.zip`、`.r00` 缺失主卷 `.rar` 的主卷缺失拦截，并扩展支持超过 99 卷（`100+` 卷）的分卷编号序列检查。
+
+### 优化
+- **多引擎验密与失败重试提速 (`core/engine.py`)**：
+  - WinRAR 对非 RAR 格式跳过低效的 GUI `WinRAR.exe lt` 探测步骤，消除密码预检时的 10 秒超时等待卡顿；
+  - 新增 `early_abort_repeat_token` 机制，在旧版 Bandizip（`bz 7.06`）解压 AES-256 加密 ZIP 错密刷屏 `Enter password:` 时提前终止子进程，并移除 Bandizip 失败时的重复冗余重试。
+- **快速预检降级容错与专项回归测试 (`core/engine.py` & `tests/`)**：
+  - `fast_precheck` 对已明确判定需要密码的压缩包在预检异常时自动降级回退至常规密码库逐一尝试，避免误中断；
+  - 新增 `tests/test_encrypted_7z_and_retry.py` 与 `tests/test_matrix_classification_fixes.py` 回归测试套件（并同步补充 `tests/test_phase2.py` 与 `tests/test_v140_new_features.py`），全面覆盖加密 7z、多格式分卷、图种、路径清洗与单任务覆写重试场景。
+
 ## [1.3.2] - 2026-12-08
 
 ### 优化
