@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
 
 from ui.theme.fonts import text_font
 from ui.theme.theme_manager import get_current_theme
+from ui.widgets.header_plate import HeaderPlate
 from ui.widgets.smooth_label import SmoothLabel
 
 
@@ -20,17 +21,25 @@ class SettingsGroup(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(8)
 
+        self.header_plate = HeaderPlate(self, section=True)
+        head_lay = QVBoxLayout(self.header_plate)
+        head_lay.setContentsMargins(0, 0, 0, 0)
+        head_lay.setSpacing(8)
+
         # 分组标题：粗体，走灰度抗锯齿（避免 ClearType 彩边）
-        self.title_label = SmoothLabel(title, self, get_current_theme().text)
+        self.title_label = SmoothLabel(title, self.header_plate, get_current_theme().text)
         self.title_label.setObjectName("SectionTitle")
         self.title_label.setFont(text_font(14, QFont.Weight.DemiBold))
-        outer.addWidget(self.title_label)
+        head_lay.addWidget(self.title_label)
 
-        self.desc_label = QLabel(desc, self)
+        self.desc_label = QLabel(desc, self.header_plate)
         self.desc_label.setObjectName("SectionDesc")
         self.desc_label.setWordWrap(True)
         self.desc_label.setVisible(bool(desc))
-        outer.addWidget(self.desc_label)
+        head_lay.addWidget(self.desc_label)
+
+        self.header_plate.sync_plate()
+        outer.addWidget(self.header_plate)
 
         self.card = QFrame(self)
         self.card.setObjectName("GroupCard")

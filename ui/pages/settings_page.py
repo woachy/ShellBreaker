@@ -46,8 +46,9 @@ from ui.theme.theme_manager import (
     repolish,
     set_theme,
 )
-from ui.widgets.centered_column import CenteredColumn
+from ui.widgets.action_button import SpacedPushButton
 from ui.widgets.combo_box import combo_with_items
+from ui.widgets.header_plate import HeaderPlate
 from ui.widgets.number_box import NumberBox
 from ui.widgets.path_picker import PathPicker
 from ui.widgets.setting_row import SettingRow
@@ -165,7 +166,7 @@ class _ThemeSwatchCard(QPushButton):
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         theme = get_current_theme()
         checked = self.isChecked()
-        radius = float(max(6, int(getattr(theme, "card_radius", 6) or 6)))
+        radius = float(max(4, int(getattr(theme, "card_radius", 8) or 8)))
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -365,34 +366,45 @@ class SettingsPage(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         root.addWidget(self.scroll)
 
-        holder = CenteredColumn(margins=(PAGE_MARGIN, 8, PAGE_MARGIN, 24), parent=self.scroll)
-        self.column = holder.body
-        self.column.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        col = QVBoxLayout(self.column)
-        col.setContentsMargins(0, 0, 0, 0)
+        holder = QWidget(self.scroll)
+        holder.setObjectName("ScrollBody")
+        self.column = holder
+        col = QVBoxLayout(holder)
+        col.setContentsMargins(PAGE_MARGIN, 8, PAGE_MARGIN, 24)
         col.setSpacing(16)
 
         # ---- 页头 ----
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 4)
-        header.setSpacing(12)
-        title_col = QVBoxLayout()
-        title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(4)
-        self.title_label = SmoothLabel("设置", self.column, get_current_theme().text)
+        self.header_plate = HeaderPlate(self.column)
+        header = QVBoxLayout(self.header_plate)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(5)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(12)
+
+        self.title_label = SmoothLabel("设置", self.header_plate, get_current_theme().text)
         self.title_label.setObjectName("PageTitle")
         self.title_label.setFont(display_font(28))
-        title_col.addWidget(self.title_label)
-        self.subtitle_label = QLabel("更改会立即保存；路径无效时不会写入配置。", self.column)
-        self.subtitle_label.setObjectName("PageSubtitle")
-        title_col.addWidget(self.subtitle_label)
-        header.addLayout(title_col, 1)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        title_row.addWidget(self.title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
 
-        self.status_label = QLabel(SAVED_TEXT, self.column)
+        self.status_label = QLabel(SAVED_TEXT, self.header_plate)
         self.status_label.setObjectName("SavedStatus")
         self.status_label.setProperty("state", "saved")
-        header.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignTop)
-        col.addLayout(header)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        title_row.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        header.addLayout(title_row)
+
+        self.subtitle_label = QLabel("更改会立即保存；路径无效时不会写入配置。", self.header_plate)
+        self.subtitle_label.setObjectName("PageSubtitle")
+        self.subtitle_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        header.addWidget(self.subtitle_label)
+
+        self.header_plate.sync_plate()
+        col.addWidget(self.header_plate)
 
         # ---- 分组：引擎 ----
         self.grp_engine = SettingsGroup("引擎", "选择解压内核，并手动指定可执行文件位置。", self.column)
@@ -533,7 +545,7 @@ class SettingsPage(QWidget):
         theme_ctrl_lay.setContentsMargins(0, 0, 0, 0)
         theme_ctrl_lay.setSpacing(8)
 
-        self.btn_refresh_wallpaper = QPushButton("重新拾色", theme_ctrl)
+        self.btn_refresh_wallpaper = SpacedPushButton("重新拾色", theme_ctrl)
         self.btn_refresh_wallpaper.setObjectName("Secondary")
         self.btn_refresh_wallpaper.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh_wallpaper.setFixedHeight(30)
@@ -544,6 +556,7 @@ class SettingsPage(QWidget):
 
         self.combo_theme = combo_with_items(THEME_ITEMS, theme_ctrl)
         self.combo_theme.setMinimumWidth(180)
+        self.combo_theme.setVisible(False)  # 保留属性与双向同步链路，仅隐藏避免与下方色卡重复
         theme_ctrl_lay.addWidget(self.combo_theme)
 
         self.row_theme = SettingRow("界面主题", "切换后立即生效并自动持久化保存", theme_ctrl)
@@ -588,13 +601,13 @@ class SettingsPage(QWidget):
         self.lbl_wallpaper_name.setMaximumWidth(220)
         wp_file_ctrl_lay.addWidget(self.lbl_wallpaper_name, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_select_wallpaper = QPushButton("选择壁纸图片...", wp_file_ctrl)
+        self.btn_select_wallpaper = SpacedPushButton("选择壁纸图片...", wp_file_ctrl)
         self.btn_select_wallpaper.setObjectName("Secondary")
         self.btn_select_wallpaper.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_select_wallpaper.setFixedHeight(30)
         wp_file_ctrl_lay.addWidget(self.btn_select_wallpaper, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_clear_wallpaper = QPushButton("清除", wp_file_ctrl)
+        self.btn_clear_wallpaper = SpacedPushButton("清除", wp_file_ctrl)
         self.btn_clear_wallpaper.setObjectName("Subtle")
         self.btn_clear_wallpaper.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear_wallpaper.setFixedHeight(30)
@@ -661,7 +674,7 @@ class SettingsPage(QWidget):
         )
         self.grp_advanced.add_row(self.row_nested_confirm_limit)
 
-        self.btn_clean_cache = QPushButton("清空缓存…", self)
+        self.btn_clean_cache = SpacedPushButton("清空缓存…", self)
         self.btn_clean_cache.setObjectName("DangerSubtle")
         self.btn_clean_cache.setCursor(Qt.CursorShape.PointingHandCursor)
         self.row_clean_cache = SettingRow(
@@ -671,7 +684,7 @@ class SettingsPage(QWidget):
         )
         self.grp_advanced.add_row(self.row_clean_cache)
 
-        self.btn_reset_defaults = QPushButton("恢复默认", self)
+        self.btn_reset_defaults = SpacedPushButton("恢复默认", self)
         self.btn_reset_defaults.setObjectName("Subtle")
         self.btn_reset_defaults.setCursor(Qt.CursorShape.PointingHandCursor)
         self.row_reset = SettingRow(
@@ -685,7 +698,7 @@ class SettingsPage(QWidget):
         # ---- 分组：关于与更新 ----
         self.grp_about = SettingsGroup("关于与更新", "查看应用版本并配置在线更新策略。", self.column)
 
-        self.btn_check_update = QPushButton("检查更新", self)
+        self.btn_check_update = SpacedPushButton("检查更新", self)
         self.btn_check_update.setObjectName("Secondary")
         self.btn_check_update.setMinimumWidth(96)
         self.btn_check_update.setCursor(Qt.CursorShape.PointingHandCursor)

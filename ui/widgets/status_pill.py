@@ -7,13 +7,14 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
     QTableView,
+    QToolTip,
 )
 
 from ui.theme.theme_manager import get_current_theme
@@ -64,6 +65,14 @@ class _TableRowHoverFilter(QObject):
             idx = self._view.indexAt(pos)
             self._set_hovered_row(idx.row() if idx.isValid() else -1)
         elif etype in (QEvent.Type.Leave, QEvent.Type.HoverLeave):
+            vp = self._view.viewport()
+            if vp is not None:
+                local_pos = vp.mapFromGlobal(QCursor.pos())
+                if vp.rect().contains(local_pos):
+                    idx = self._view.indexAt(local_pos)
+                    if idx.isValid():
+                        self._set_hovered_row(idx.row())
+                        return False
             self._set_hovered_row(-1)
         return False
 
@@ -181,21 +190,36 @@ class StatusPillDelegate(QStyledItemDelegate):
                     display_text,
                 )
 
-        # 行分隔线（QSS 的 item 边框对自绘委托无效，这里补上）
+        # 行分隔线（QSS 的 item 边框对自绘委托无效，这里补上并关闭抗锯齿以保持与文字行一致）
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setPen(QColor(theme.divider))
-        painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
+        painter.drawLine(rect.left(), rect.bottom(), rect.right() + 1, rect.bottom())
         painter.restore()
 
     def sizeHint(self, option, index) -> QSize:  # noqa: D102
         size = super().sizeHint(option, index)
         return QSize(size.width(), max(size.height(), 44))
 
+    def helpEvent(self, event, view, option, index):  # noqa: N802
+        if event is not None and event.type() == QEvent.Type.ToolTip and index.isValid():
+            tip = index.data(Qt.ItemDataRole.ToolTipRole)
+            text = str(tip or "").strip()
+            if not text:
+                text = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
+            if text:
+                QToolTip.showText(event.globalPos(), text, view, option.rect)
+                return True
+            QToolTip.hideText()
+            return False
+        return super().helpEvent(event, view, option, index)
+
 
 class RowTextDelegate(QStyledItemDelegate):
     """通用文本列委托：自绘行背景（选中 / 整行悬停）+ 12px 左内边距 + 底部分隔线。
 
     所有列共用同一套背景绘制与 _hovered_row 状态，行悬停时整行颜色一致无半行断裂；
-    文本颜色按角色取 theme.text（主）或 theme.text2（次）。
+    路径文本（含 \\ 或 /）自动采用 ElideMiddle 中间省略，普通文本保持 ElideRight，
+    并在未显式设置 ToolTipRole 时自动以全文作为悬停提示兜底。
     """
 
     TEXT_PADDING = 12
@@ -206,12 +230,31 @@ class RowTextDelegate(QStyledItemDelegate):
         if isinstance(parent, QAbstractItemView):
             _ensure_row_hover_tracker(parent)
 
+    @staticmethod
+    def elide_mode_for_text(text: str) -> Qt.TextElideMode:
+        if "\\" in text or "/" in text:
+            return Qt.TextElideMode.ElideMiddle
+        return Qt.TextElideMode.ElideRight
+
     def initStyleOption(self, option: QStyleOptionViewItem, index):  # noqa: N802
         super().initStyleOption(option, index)
         theme = get_current_theme()
         color = theme.text if self._color_key == "text" else theme.text2
         option.palette.setColor(option.palette.ColorRole.Text, QColor(color))
         option.palette.setColor(option.palette.ColorRole.HighlightedText, QColor(theme.text))
+
+    def helpEvent(self, event, view, option, index):  # noqa: N802
+        if event is not None and event.type() == QEvent.Type.ToolTip and index.isValid():
+            tip = index.data(Qt.ItemDataRole.ToolTipRole)
+            text = str(tip or "").strip()
+            if not text:
+                text = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
+            if text:
+                QToolTip.showText(event.globalPos(), text, view, option.rect)
+                return True
+            QToolTip.hideText()
+            return False
+        return super().helpEvent(event, view, option, index)
 
     def paint(self, painter, option, index):  # noqa: D102
         theme = get_current_theme()
@@ -235,7 +278,8 @@ class RowTextDelegate(QStyledItemDelegate):
             painter.setPen(QColor(color))
             text_rect = rect.adjusted(self.TEXT_PADDING, 0, -8, 0)
             metrics = painter.fontMetrics()
-            elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, text_rect.width())
+            elide_mode = self.elide_mode_for_text(text)
+            elided = metrics.elidedText(text, elide_mode, max(0, text_rect.width()))
             painter.drawText(
                 text_rect,
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -243,7 +287,7 @@ class RowTextDelegate(QStyledItemDelegate):
             )
 
         painter.setPen(QColor(theme.divider))
-        painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
+        painter.drawLine(rect.left(), rect.bottom(), rect.right() + 1, rect.bottom())
         painter.restore()
 
 

@@ -1,20 +1,22 @@
 """左侧导航 (NavigationView)。
 
-260px 展开 / 48px 图标栏（窗口宽度 < 1008 时折叠）；
-选中项左侧 3px 强调色竖条 + 淡强调底色。
+216px 展开 / 48px 图标栏（窗口宽度 < 1008 时折叠）；
+选中项采用 Win11 Fluent 圆角胶囊底色 + 左侧 3×16px 强调色短竖条。
 """
 from __future__ import annotations
 
 import weakref
 
-from PySide6.QtCore import QEvent, QPointF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QStyle,
+    QStyleOptionButton,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +33,7 @@ from ui.theme.icons import (
 )
 from ui.theme.theme_manager import get_current_theme, get_theme_notifier, repolish
 from ui.theme.tokens import NAV_COLLAPSED_WIDTH, NAV_WIDTH
+from ui.widgets.action_button import SpacedPushButton
 
 
 class _UpdateDot(QWidget):
@@ -53,14 +56,79 @@ class _UpdateDot(QWidget):
         painter.end()
 
 
-class NavItem(QPushButton):
-    """导航条目：图标 + 文本，选中态由 QSS :checked 处理，可选右上角/右侧徽标圆点。"""
+class _NavToggleButton(QPushButton):
+    """侧边栏汉堡折叠按钮：悬停/按下绘制左右内缩 5px、圆角 6px 胶囊背景。"""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._hovered = False
+        self._collapsed = False
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = bool(collapsed)
+        self.setProperty("collapsed", "true" if collapsed else "false")
+        repolish(self)
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(32, 36)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        theme = get_current_theme()
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        pressed = bool(opt.state & QStyle.StateFlag.State_Sunken)
+        hovered = self._hovered or bool(opt.state & QStyle.StateFlag.State_MouseOver)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        pill_rect = QRectF(
+            5.0,
+            2.0,
+            max(0.0, float(self.width()) - 10.0),
+            max(0.0, float(self.height()) - 4.0),
+        )
+        bg_hex = theme.nav_checked if pressed else (theme.nav_hover if hovered else "")
+        if bg_hex:
+            bg_color = QColor(bg_hex)
+            if bg_color.isValid():
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bg_color)
+                painter.drawRoundedRect(pill_rect, 6.0, 6.0)
+
+        icon_sz = 16
+        ix = (self.width() - icon_sz) // 2 if self._collapsed else 16
+        iy = (self.height() - icon_sz) // 2
+        icon_mode = QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled
+        self.icon().paint(
+            painter,
+            QRect(ix, iy, icon_sz, icon_sz),
+            Qt.AlignmentFlag.AlignCenter,
+            icon_mode,
+        )
+        painter.end()
+
+
+class NavItem(SpacedPushButton):
+    """导航条目：Win11 Fluent 圆角胶囊底色 + 左侧 3×16px 短指示条 + 图标 + 文本 + 可选徽标圆点。"""
 
     def __init__(self, text: str, glyph: str, parent: QWidget | None = None):
-        super().__init__(text, parent)
+        super().__init__(text, parent, gap=9, left_align=True)
         self._glyph = glyph
         self._text = text
         self._collapsed = False
+        self._hovered = False
         self._has_badge = False
         self._badge_tooltip = ""
         self.setObjectName("NavItem")
@@ -72,6 +140,19 @@ class NavItem(QPushButton):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.toggled.connect(lambda _checked=False: self._apply_icon())
         self._apply_icon()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(32, 40)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
 
     def _apply_icon(self) -> None:
         theme = get_current_theme()
@@ -107,27 +188,100 @@ class NavItem(QPushButton):
         self._apply_icon()
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
-        super().paintEvent(event)
-        if not self._has_badge:
-            return
         theme = get_current_theme()
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        checked = self.isChecked()
+        pressed = bool(opt.state & QStyle.StateFlag.State_Sunken)
+        hovered = self._hovered or bool(opt.state & QStyle.StateFlag.State_MouseOver)
+
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        ring_hex = theme.nav_checked if self.isChecked() else (getattr(theme, "nav_surface", "") or theme.nav)
-        ring_color = QColor(ring_hex)
-        if not ring_color.isValid():
-            ring_color = QColor(theme.nav)
-        painter.setPen(QPen(ring_color, 1.5))
-        painter.setBrush(QColor(theme.accent))
-        if self._collapsed:
-            cx = self.width() / 2.0 + 7.5
-            cy = self.height() / 2.0 - 6.5
-            radius = 3.5
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        # 1. 圆角胶囊底色（左右各内缩 5px，上下各留 2px 防粘连，圆角 6px）
+        pill_rect = QRectF(
+            5.0,
+            2.0,
+            max(0.0, float(self.width()) - 10.0),
+            max(0.0, float(self.height()) - 4.0),
+        )
+        bg_hex = ""
+        if checked or pressed:
+            bg_hex = theme.nav_checked
+        elif hovered:
+            bg_hex = theme.nav_hover
+        if bg_hex:
+            bg_color = QColor(bg_hex)
+            if bg_color.isValid():
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bg_color)
+                painter.drawRoundedRect(pill_rect, 6.0, 6.0)
+
+        # 2. 选中态左侧垂直居中短竖条（3×16px，圆角 1.5px，贴合胶囊左缘）
+        if checked:
+            ind_w = 3.0
+            ind_h = 16.0
+            ind_x = pill_rect.left()
+            ind_y = (float(self.height()) - ind_h) / 2.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.accent))
+            painter.drawRoundedRect(QRectF(ind_x, ind_y, ind_w, ind_h), 1.5, 1.5)
+
+        # 3. 16×16 图标
+        icon_sz = 16
+        iy = (self.height() - icon_sz) // 2
+        if self._collapsed or not self.text():
+            ix = (self.width() - icon_sz) // 2
         else:
-            cx = float(self.width() - 18)
-            cy = self.height() / 2.0
-            radius = 3.5
-        painter.drawEllipse(QPointF(cx, cy), radius, radius)
+            ix = 16
+        icon_rect = QRect(ix, iy, icon_sz, icon_sz)
+        icon_mode = QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled
+        icon_state = QIcon.State.On if checked else QIcon.State.Off
+        self.icon().paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter, icon_mode, icon_state)
+
+        # 4. 展开态文本（9px 间距）
+        if (not self._collapsed) and self.text():
+            tx = ix + icon_sz + self._icon_text_gap
+            right_pad = 26 if self._has_badge else 12
+            tw = max(0, self.width() - tx - right_pad)
+            text_rect = QRectF(float(tx), 0.0, float(tw), float(self.height()))
+            font = QFont(self.font())
+            font.setPixelSize(13)
+            font.setWeight(QFont.Weight.DemiBold if checked else QFont.Weight.Normal)
+            painter.setFont(font)
+            painter.setPen(QColor(theme.text if (checked or hovered) else theme.text2))
+            elided = painter.fontMetrics().elidedText(
+                self.text(), Qt.TextElideMode.ElideRight, tw
+            )
+            painter.drawText(
+                text_rect,
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                elided,
+            )
+
+        # 5. 新版本提示圆点徽标
+        if self._has_badge:
+            ring_hex = (
+                theme.nav_checked
+                if checked
+                else (getattr(theme, "nav_surface", "") or theme.nav)
+            )
+            ring_color = QColor(ring_hex)
+            if not ring_color.isValid():
+                ring_color = QColor(theme.nav)
+            painter.setPen(QPen(ring_color, 1.5))
+            painter.setBrush(QColor(theme.accent))
+            if self._collapsed:
+                cx = self.width() / 2.0 + 7.5
+                cy = self.height() / 2.0 - 6.5
+                radius = 3.5
+            else:
+                cx = float(self.width() - 18)
+                cy = self.height() / 2.0
+                radius = 3.5
+            painter.drawEllipse(QPointF(cx, cy), radius, radius)
+
         painter.end()
 
 
@@ -172,7 +326,7 @@ class NavigationView(QFrame):
         root.addWidget(self.brand_row)
 
         # ---- 汉堡折叠按钮（品牌行正下方，与下方 NavItem 16px 图标水平对齐） ----
-        self.btn_toggle = QPushButton(self)
+        self.btn_toggle = _NavToggleButton(self)
         self.btn_toggle.setObjectName("NavToggleButton")
         self.btn_toggle.setFixedHeight(36)
         self.btn_toggle.setIconSize(QSize(16, 16))
@@ -335,9 +489,7 @@ class NavigationView(QFrame):
         for button in self._buttons:
             button.set_collapsed(collapsed)
         self.btn_toggle.setToolTip("展开侧边栏" if collapsed else "收起侧边栏")
-        self.btn_toggle.setProperty("collapsed", "true" if collapsed else "false")
-        repolish(self.btn_toggle)
-        self.btn_toggle.update()
+        self.btn_toggle.set_collapsed(collapsed)
         if collapsed:
             self.app_icon_lbl.setFixedSize(20, 20)
             self.brand_row.layout().setAlignment(

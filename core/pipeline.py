@@ -392,11 +392,17 @@ class ExtractionPipeline:
             return self._wait_for_password(task_id)
         return None
 
+    def _task_is_aborted(self, task_id: str) -> bool:
+        """安全判定任务是否已被中止（兼容 _is_aborted 为 None 的直接调用场景）。"""
+        if self._is_aborted and self._is_aborted(task_id):
+            return True
+        if self._engine is not None and hasattr(self._engine, "is_aborted") and self._engine.is_aborted(task_id):
+            return True
+        return False
+
     def _check_aborted(self, task_id: str):
         """检查任务是否已被中止，若是则抛出 ExtractionAbortedError。"""
-        if self._is_aborted and self._is_aborted(task_id):
-            raise ExtractionAbortedError(task_id, "用户手动中止")
-        if self._engine is not None and hasattr(self._engine, "is_aborted") and self._engine.is_aborted(task_id):
+        if self._task_is_aborted(task_id):
             raise ExtractionAbortedError(task_id, "用户手动中止")
 
     # ---------- 核心解压流程 ----------
@@ -523,16 +529,29 @@ class ExtractionPipeline:
             fail_reason = "用户手动中止"
             logger.info(f"[{task_id}] 任务已被中止: {e}")
         except PasswordRequiredError as e:
-            fail_reason = "需要密码，且用户未提供"
-            logger.warning(f"[{task_id}] {fail_reason}: {e}")
+            if self._task_is_aborted(task_id):
+                fail_reason = "用户手动中止"
+                logger.info(f"[{task_id}] 任务已被中止: {e}")
+            else:
+                total_done = self._get_counters(task_id).get("total", 0)
+                nested_name = os.path.basename(getattr(e, "archive", "") or "")
+                if total_done > 0 and nested_name:
+                    fail_reason = f"嵌套包需要密码，且用户未提供 ({nested_name})"
+                else:
+                    fail_reason = "需要密码，且用户未提供"
+                logger.warning(f"[{task_id}] {fail_reason}: {e}")
         except WrongPasswordError as e:
-            fail_reason = "密码错误"
-            logger.warning(f"[{task_id}] {fail_reason}: {e}")
+            if self._task_is_aborted(task_id):
+                fail_reason = "用户手动中止"
+                logger.info(f"[{task_id}] 任务已被中止: {e}")
+            else:
+                fail_reason = "密码错误"
+                logger.warning(f"[{task_id}] {fail_reason}: {e}")
         except ZipBombDetectedError as e:
             fail_reason = f"Zip Bomb 防御: 深度超过 {MAX_NEST_DEPTH} 层"
             logger.warning(f"[{task_id}] {fail_reason}")
         except ExtractionFailedError as e:
-            if self._is_aborted(task_id):
+            if self._task_is_aborted(task_id):
                 fail_reason = "用户手动中止"
                 logger.info(f"[{task_id}] 任务已被中止: {e}")
             elif "不支持 .lz4/.zst" in (e.stderr or ""):
@@ -542,7 +561,7 @@ class ExtractionPipeline:
                 fail_reason = "文件损坏/格式错误"
                 logger.error(f"[{task_id}] {fail_reason}: {e}")
         except SandboxError as e:
-            if self._is_aborted(task_id):
+            if self._task_is_aborted(task_id):
                 fail_reason = "用户手动中止"
                 logger.info(f"[{task_id}] 任务已被中止: {e}")
             else:
@@ -1206,8 +1225,20 @@ class ExtractionPipeline:
                 if temp_dest.exists():
                     shutil.rmtree(str(temp_dest), ignore_errors=True)
                 raise
-            except (PasswordRequiredError, WrongPasswordError, ExtractionFailedError) as e:
-                logger.warning(f"[{task_id}] 伪装试解压失败/需密码 ({temp_archive.name}): {e}，触发核心回滚")
+            except (PasswordRequiredError, WrongPasswordError) as e:
+                logger.warning(
+                    f"[{task_id}] 嵌套伪装加密包需密码且用户取消输入 ({temp_archive.name}): {e}，回滚并终止任务"
+                )
+                try:
+                    os.replace(temp_archive, orig_candidate)
+                except OSError:
+                    pass
+                if temp_dest.exists():
+                    shutil.rmtree(str(temp_dest), ignore_errors=True)
+                self._check_aborted(task_id)
+                raise
+            except ExtractionFailedError as e:
+                logger.warning(f"[{task_id}] 伪装试解压失败 ({temp_archive.name}): {e}，触发核心回滚")
                 # 【核心回滚】：立即将 temp_archive 还原重命名为原始文件名（绝不计入解压次数）
                 try:
                     os.replace(temp_archive, orig_candidate)
@@ -1383,12 +1414,11 @@ class ExtractionPipeline:
                         if learned_pwd not in passwords and learned_pwd not in nested_ctx:
                             passwords.append(learned_pwd)
                 except (PasswordRequiredError, WrongPasswordError):
-                    logger.warning(f"[{task_id}] 嵌套包需密码且用户未提供，跳过: {archive.name}")
-                    skipped_archives.add(archive)
+                    logger.warning(f"[{task_id}] 嵌套包需密码且用户未提供，终止任务: {archive.name}")
                     if temp_dest.exists():
                         shutil.rmtree(str(temp_dest), ignore_errors=True)
-                    self._restore_layer_progress(task_id)
-                    continue
+                    self._check_aborted(task_id)
+                    raise
                 except ExtractionFailedError as e:
                     logger.warning(f"[{task_id}] 嵌套解压失败: {archive.name} — {e}")
                     skipped_archives.add(archive)

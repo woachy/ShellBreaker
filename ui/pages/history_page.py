@@ -6,7 +6,7 @@ import os
 import weakref
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QFont, QGuiApplication
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -16,8 +16,10 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -36,7 +38,9 @@ from ui.theme.icons import (
     glyph_pixmap,
 )
 from ui.theme.theme_manager import ensure_theme, get_current_theme, get_theme_notifier, repolish
-from ui.theme.tokens import TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT
+from ui.theme.tokens import PAGE_MARGIN, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT
+from ui.widgets.action_button import SpacedPushButton
+from ui.widgets.header_plate import HeaderPlate
 from ui.widgets.smooth_label import SmoothLabel
 from ui.widgets.status_pill import PrimaryTextDelegate, SecondaryTextDelegate, StatusPillDelegate
 
@@ -109,6 +113,54 @@ def _normalize_record(record: dict) -> dict[str, str]:
     }
 
 
+class _RowActionsWidget(QWidget):
+    """历史记录操作列容器：保持整行悬停不断开，并在占满行高时绘制底部分割线。"""
+
+    def __init__(self, table: QTableWidget):
+        super().__init__(table)
+        self._table = table
+        self.setObjectName("RowActions")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
+        self.setMouseTracking(True)
+
+    def event(self, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.ToolTip:
+            pos = event.pos()
+            child = self.childAt(pos)
+            if isinstance(child, QPushButton) and not child.isEnabled():
+                tip = child.toolTip()
+                if tip:
+                    QToolTip.showText(event.globalPos(), tip, child)
+                    return True
+        return super().event(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        vp = self._table.viewport()
+        if vp is not None:
+            pos_in_vp = self.mapTo(vp, event.position().toPoint())
+            idx = self._table.indexAt(pos_in_vp)
+            row = idx.row() if idx.isValid() else -1
+            if self._table.property("_hovered_row") != row:
+                self._table.setProperty("_hovered_row", row)
+                vp.update()
+        super().mouseMoveEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        row = self._table.rowAt(self.y() + self.height() // 2)
+        if row >= 0:
+            row_bottom = self._table.rowViewportPosition(row) + self._table.rowHeight(row) - 1
+            self_bottom = self.y() + self.height() - 1
+            if self_bottom >= row_bottom:
+                theme = get_current_theme()
+                p = QPainter(self)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                p.setPen(QColor(theme.divider))
+                p.drawLine(0, self.height() - 1, max(0, self.width() - 1), self.height() - 1)
+                p.end()
+        super().paintEvent(event)
+
+
 class HistoryPage(QWidget):
     """独立「历史解压记录」页面。"""
 
@@ -143,23 +195,28 @@ class HistoryPage(QWidget):
 
         content = QWidget(self)
         content_lay = QVBoxLayout(content)
-        content_lay.setContentsMargins(24, 8, 24, 14)
-        content_lay.setSpacing(12)
+        content_lay.setContentsMargins(PAGE_MARGIN, 8, PAGE_MARGIN, 14)
+        content_lay.setSpacing(0)
 
         # ---- 页头 ----
-        header = QVBoxLayout()
+        self.header_plate = HeaderPlate(content)
+        header = QVBoxLayout(self.header_plate)
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(2)
-        self.title_label = SmoothLabel("历史记录", self, get_current_theme().text)
+        header.setSpacing(5)
+        self.title_label = SmoothLabel("历史记录", self.header_plate, get_current_theme().text)
         self.title_label.setObjectName("PageTitle")
         self.title_label.setFont(display_font(28))
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.subtitle_label = QLabel(
-            "查看过往解压记录，支持搜索过滤、快速定位目录与再次解压", self
+            "查看过往解压记录，支持搜索过滤、快速定位目录与再次解压", self.header_plate
         )
         self.subtitle_label.setObjectName("PageSubtitle")
+        self.subtitle_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         header.addWidget(self.title_label)
         header.addWidget(self.subtitle_label)
-        content_lay.addLayout(header)
+        self.header_plate.sync_plate()
+        content_lay.addWidget(self.header_plate)
+        content_lay.addSpacing(16)
 
         # ---- 主卡片 ----
         self.history_card = QFrame(self)
@@ -201,7 +258,7 @@ class HistoryPage(QWidget):
         )
         head_lay.addWidget(self.search_input, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_clear_all = QPushButton("一键清空", card_header)
+        self.btn_clear_all = SpacedPushButton("一键清空", card_header)
         self.btn_clear_all.setObjectName("DangerSubtle")
         self.btn_clear_all.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear_all.setFixedHeight(28)
@@ -241,10 +298,10 @@ class HistoryPage(QWidget):
         header_view.setSectionResizeMode(self.COL_STATUS, QHeaderView.ResizeMode.Fixed)
         header_view.resizeSection(self.COL_STATUS, 132)
         header_view.setSectionResizeMode(self.COL_ENGINE, QHeaderView.ResizeMode.Fixed)
-        header_view.resizeSection(self.COL_ENGINE, 116)
+        header_view.resizeSection(self.COL_ENGINE, 152)
         header_view.setSectionResizeMode(self.COL_REMARK, QHeaderView.ResizeMode.Stretch)
         header_view.setSectionResizeMode(self.COL_ACTIONS, QHeaderView.ResizeMode.Fixed)
-        header_view.resizeSection(self.COL_ACTIONS, 176)
+        header_view.resizeSection(self.COL_ACTIONS, 212)
 
         self.table.setItemDelegateForColumn(self.COL_TIME, SecondaryTextDelegate(self.table))
         self.table.setItemDelegateForColumn(self.COL_FILENAME, PrimaryTextDelegate(self.table))
@@ -356,38 +413,47 @@ class HistoryPage(QWidget):
 
     # ------------------------------------------------------------------ 数据填充与过滤
     def _make_actions_widget(self, rec: dict[str, str]) -> QWidget:
-        container = QWidget(self.table)
-        container.setObjectName("RowActions")
-        container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        container.setAutoFillBackground(False)
+        container = _RowActionsWidget(self.table)
 
         lay = QHBoxLayout(container)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(2)
+        lay.setContentsMargins(8, 0, 8, 0)
+        lay.setSpacing(12)
 
         record_id = rec["record_id"]
         src_path = rec["src_path"]
         dest_path = rec["dest_path"]
 
+        can_open = bool(dest_path or src_path)
         btn_open = QPushButton("打开目录", container)
         btn_open.setObjectName("RowMoreButton")
-        btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_open.setProperty("actionRole", "link")
+        btn_open.setCursor(
+            Qt.CursorShape.PointingHandCursor if can_open else Qt.CursorShape.ArrowCursor
+        )
         btn_open.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_open.setFixedHeight(26)
-        btn_open.setEnabled(bool(dest_path or src_path))
-        btn_open.setToolTip(dest_path or src_path or "未记录输出路径")
+        btn_open.setEnabled(can_open)
+        btn_open.setToolTip(
+            f"打开目录：{dest_path or src_path}" if can_open else "输出目录不存在"
+        )
         btn_open.clicked.connect(
             lambda _checked=False, d=dest_path, s=src_path: self.open_dir_requested.emit(d, s)
         )
         lay.addWidget(btn_open)
 
+        can_reextract = bool(src_path)
         btn_reextract = QPushButton("再次解压", container)
         btn_reextract.setObjectName("RowMoreButton")
-        btn_reextract.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_reextract.setProperty("actionRole", "link")
+        btn_reextract.setCursor(
+            Qt.CursorShape.PointingHandCursor if can_reextract else Qt.CursorShape.ArrowCursor
+        )
         btn_reextract.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_reextract.setFixedHeight(26)
-        btn_reextract.setEnabled(bool(src_path))
-        btn_reextract.setToolTip(f"再次解压：{src_path}" if src_path else "未记录源文件路径")
+        btn_reextract.setEnabled(can_reextract)
+        btn_reextract.setToolTip(
+            f"再次解压：{src_path}" if can_reextract else "源文件不存在，无法再次解压"
+        )
         btn_reextract.clicked.connect(
             lambda _checked=False, s=src_path: self.reextract_requested.emit(s)
         )
@@ -404,6 +470,7 @@ class HistoryPage(QWidget):
             lambda _checked=False, rid=record_id: self.delete_requested.emit(rid)
         )
         lay.addWidget(btn_delete)
+        lay.addStretch(1)
 
         return container
 

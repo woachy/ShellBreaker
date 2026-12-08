@@ -17,7 +17,7 @@ from typing import Optional
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPaintEvent
-from PySide6.QtWidgets import QSizePolicy, QWidget
+from PySide6.QtWidgets import QSizePolicy, QTableView, QWidget
 
 from ui.theme.theme_manager import get_current_theme
 from ui.theme.tokens import Tokens
@@ -52,6 +52,7 @@ class ExtractionProgressWidget(QWidget):
         self._status_text: str = ""
         self._terminal_state: Optional[str] = None
         self._has_started: bool = False
+        self._waiting_state: bool = False
 
         # 不确定态往返滑块相位 [0.0, 2.0)
         self._anim_phase: float = 0.0
@@ -102,6 +103,22 @@ class ExtractionProgressWidget(QWidget):
         return QSize(150, 24)
 
     # ---- 公共状态控制 ----
+    @staticmethod
+    def _is_waiting_text(text: str) -> bool:
+        s = (text or "").strip()
+        return any(tok in s for tok in ("排队", "等待", "待开始", "待确认"))
+
+    def set_waiting_state(self, status_text: str = "") -> None:
+        """进入排队 / 等待 / 待开始 / 待确认继续展示态（不画进度轨道，仅显示弱化破折号）。"""
+        self._terminal_state = None
+        self._waiting_state = True
+        self._has_started = False
+        if status_text:
+            self._status_text = str(status_text)
+            self.setToolTip(self._status_text)
+        self.stop_animation()
+        self.update()
+
     def update_state(
         self,
         current_percent: int,
@@ -114,14 +131,20 @@ class ExtractionProgressWidget(QWidget):
         self._completed_count = max(0, int(completed_count))
         self._status_text = str(status_text or "")
         self._terminal_state = None
+        waiting_hint = self._is_waiting_text(self._status_text)
         self._has_started = (
             self._current_percent != 0
             or self._completed_count > 0
-            or (bool(self._status_text) and "排队" not in self._status_text and "等待" not in self._status_text)
+            or (bool(self._status_text) and not waiting_hint)
+        )
+        self._waiting_state = (
+            self._current_percent == 0
+            and self._completed_count == 0
+            and (waiting_hint or not self._has_started)
         )
         self.setToolTip(self._status_text)
 
-        if self._current_percent < 0:
+        if self._current_percent < 0 and not self._waiting_state:
             if not self._indeterminate_timer.isActive():
                 self._indeterminate_timer.start()
         else:
@@ -141,6 +164,7 @@ class ExtractionProgressWidget(QWidget):
         """进入终态（成功 / 失败 / 已中止 / 已跳过）：停止动画并呈现终态视觉。"""
         text = (status or "").strip()
         self._terminal_state = text
+        self._waiting_state = False
         self.stop_animation()
 
         if text.startswith("成功"):
@@ -212,6 +236,21 @@ class ExtractionProgressWidget(QWidget):
         return QColor(theme.text2)
 
     # ---- 自绘 ----
+    def _draw_table_bottom_divider(self, p: QPainter, theme: Tokens, w: float, h: float) -> None:
+        parent_vp = self.parentWidget()
+        table = parent_vp.parentWidget() if parent_vp is not None else None
+        if not isinstance(table, QTableView):
+            return
+        row = table.rowAt(self.y() + int(h // 2))
+        if row < 0:
+            return
+        row_bottom = table.rowViewportPosition(row) + table.rowHeight(row) - 1
+        self_bottom = self.y() + int(h) - 1
+        if self_bottom >= row_bottom:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            p.setPen(QColor(theme.divider))
+            p.drawLine(0, int(h) - 1, max(0, int(w) - 1), int(h) - 1)
+
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -220,6 +259,34 @@ class ExtractionProgressWidget(QWidget):
         theme = get_current_theme()
         w = float(self.width())
         h = float(self.height())
+
+        is_success = bool(self._terminal_state and self._terminal_state.startswith("成功"))
+        is_non_success_terminal = bool(self._terminal_state and not is_success)
+        is_waiting = (
+            self._terminal_state is None
+            and (
+                self._waiting_state
+                or (
+                    not self._has_started
+                    and self._current_percent == 0
+                    and self._completed_count == 0
+                )
+            )
+        )
+        if is_non_success_terminal or is_waiting:
+            dash_font = QFont(self.font())
+            dash_font.setPixelSize(12)
+            p.setFont(dash_font)
+            p.setPen(QColor(theme.text3))
+            p.drawText(
+                QRectF(_PAD_LEFT, 0.0, max(0.0, w - _PAD_LEFT - _PAD_RIGHT), h),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                "—",
+            )
+            self._draw_table_bottom_divider(p, theme, w, h)
+            p.end()
+            return
+
         cy = h / 2.0
         cell_y = cy - _CELL_H / 2.0
         track_y = cy - _TRACK_H / 2.0
@@ -323,4 +390,5 @@ class ExtractionProgressWidget(QWidget):
             self._right_label_text(),
         )
 
+        self._draw_table_bottom_divider(p, theme, w, h)
         p.end()

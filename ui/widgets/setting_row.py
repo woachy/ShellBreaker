@@ -17,7 +17,7 @@ class _ElidedLabel(QLabel):
         super().__init__(text, parent)
         self._auto_tooltip: bool = False
         self.setWordWrap(False)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         hint = super().minimumSizeHint()
@@ -64,11 +64,13 @@ class SettingRow(QWidget):
 
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(2)
+        text_col.setSpacing(3)
+        text_col.addStretch(1)
 
         self.title_label = QLabel(title, self)
         self.title_label.setObjectName("RowTitle")
         self.title_label.setMinimumWidth(0)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         text_col.addWidget(self.title_label)
 
         self.desc_label = _ElidedLabel(desc, self)
@@ -80,12 +82,17 @@ class SettingRow(QWidget):
         self.error_label.setObjectName("ErrorText")
         self.error_label.setVisible(False)
         text_col.addWidget(self.error_label)
+        text_col.addStretch(1)
 
         lay.addLayout(text_col, 1)
 
         self.control = control
         if control is not None:
-            lay.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+            is_stretchy = bool(
+                control.sizePolicy().horizontalPolicy()
+                in (QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+            )
+            lay.addWidget(control, 1 if is_stretchy else 0, Qt.AlignmentFlag.AlignVCenter)
 
     # ---- 状态 ----
     def set_error(self, text: str):

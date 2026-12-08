@@ -1,7 +1,7 @@
 """自绘对话框：通用内容框（含父窗烟熏遮罩与拖拽移动）、密码输入框、密码导入预览。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -33,6 +33,7 @@ from ui.theme.icons import (
 )
 from ui.theme.theme_manager import ensure_theme, get_current_theme, get_theme_notifier
 from ui.theme.tokens import DIALOG_WIDTH
+from ui.widgets.action_button import SpacedPushButton
 from ui.widgets.smooth_label import SmoothLabel
 
 _NON_DRAGGABLE_TYPES = (
@@ -179,14 +180,14 @@ class ContentDialog(QDialog):
         btn_row.setSpacing(8)
         btn_row.addStretch(1)
 
-        self.btn_cancel = QPushButton(cancel_text or "取消", self.card)
+        self.btn_cancel = SpacedPushButton(cancel_text or "取消", self.card)
         self.btn_cancel.setObjectName("Secondary")
         self.btn_cancel.setMinimumWidth(88)
         self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancel.setVisible(bool(cancel_text))
         btn_row.addWidget(self.btn_cancel)
 
-        self.btn_confirm = QPushButton(confirm_text, self.card)
+        self.btn_confirm = SpacedPushButton(confirm_text, self.card)
         self.btn_confirm.setObjectName("Primary")
         self.btn_confirm.setMinimumWidth(88)
         self.btn_confirm.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -367,24 +368,24 @@ class PasswordInputDialog(ContentDialog):
         self._is_retry = is_retry
         self._show_plain = False
 
-        pwd_row = QHBoxLayout()
-        pwd_row.setContentsMargins(0, 0, 0, 0)
-        pwd_row.setSpacing(8)
-
         self.pwd_edit = QLineEdit(self.card)
         self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.pwd_edit.setPlaceholderText("输入密码")
         self.pwd_edit.setMinimumHeight(32)
-        pwd_row.addWidget(self.pwd_edit, 1)
+        self.pwd_edit.setTextMargins(0, 0, 32, 0)
+        self.pwd_edit.installEventFilter(self)
+        self.body_layout.addWidget(self.pwd_edit)
 
-        self.btn_toggle_eye = QPushButton(self.card)
+        self.btn_toggle_eye = QPushButton("", self.pwd_edit)
         self.btn_toggle_eye.setObjectName("IconButton")
+        self.btn_toggle_eye.setProperty("inLineEdit", "true")
         self.btn_toggle_eye.setCheckable(True)
-        self.btn_toggle_eye.setFixedSize(32, 32)
+        self.btn_toggle_eye.setFixedSize(24, 24)
+        self.btn_toggle_eye.setIconSize(QSize(15, 15))
+        self.btn_toggle_eye.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_toggle_eye.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toggle_eye.setToolTip("显示密码")
-        pwd_row.addWidget(self.btn_toggle_eye)
-        self.body_layout.addLayout(pwd_row)
+        self.btn_toggle_eye.setAccessibleName("显示密码")
 
         self.error_lbl = QLabel("", self.card)
         self.error_lbl.setObjectName("ErrorText")
@@ -393,6 +394,28 @@ class PasswordInputDialog(ContentDialog):
 
         self.btn_toggle_eye.toggled.connect(self._on_toggle_eye)
         self._refresh_icons()
+        self._position_eye_button()
+
+    def _position_eye_button(self) -> None:
+        w = self.pwd_edit.width()
+        h = self.pwd_edit.height()
+        bw = self.btn_toggle_eye.width()
+        bh = self.btn_toggle_eye.height()
+        if w > bw + 6 and h > 0:
+            self.btn_toggle_eye.move(w - bw - 5, max(0, (h - bh) // 2))
+            self.btn_toggle_eye.raise_()
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self.pwd_edit and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            self._position_eye_button()
+        return super().eventFilter(obj, event)
+
+    def _on_dialog_theme_changed(self, _mode: str) -> None:
+        super()._on_dialog_theme_changed(_mode)
+        try:
+            self._refresh_icons()
+        except RuntimeError:
+            pass
 
     def _on_toggle_eye(self, checked: bool):
         self._show_plain = checked
@@ -406,7 +429,7 @@ class PasswordInputDialog(ContentDialog):
         theme = get_current_theme()
         if hasattr(self, "btn_toggle_eye"):
             glyph = ICON_EYE_HIDE if self._show_plain else ICON_EYE
-            self.btn_toggle_eye.setIcon(glyph_icon(glyph, theme.text2, 16))
+            self.btn_toggle_eye.setIcon(glyph_icon(glyph, theme.text2, 15))
 
     def get_password(self) -> str:
         return self.pwd_edit.text().strip()
@@ -423,6 +446,7 @@ class PasswordInputDialog(ContentDialog):
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
+        self._position_eye_button()
         self._refresh_icons()
         self.pwd_edit.setFocus()
         if self._is_retry:

@@ -10,6 +10,7 @@ import ctypes
 import html
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -429,6 +430,34 @@ class Shell(QFrame):
                 mask_color.setAlpha(max(0, min(255, int(round(mask_opacity / 100.0 * 255)))))
                 p.fillRect(full_rect, mask_color)
                 self._draw_monet_blooms(p, w, h, full_rect, bloom_primary, bloom_secondary, alpha_scale=0.35)
+
+                # 顶部页头带 (0 ~ 115px) 与底部状态栏带 (底部 48px) 柔和线性渐变托底柔化层
+                top_h = min(float(h), 115.0)
+                if top_h > 0.0:
+                    c_top = QColor(theme.window)
+                    c_top.setAlpha(0xB8)
+                    c_mid = QColor(theme.window)
+                    c_mid.setAlpha(0x78)
+                    c_end = QColor(theme.window)
+                    c_end.setAlpha(0x00)
+                    top_grad = QLinearGradient(0.0, 0.0, 0.0, top_h)
+                    top_grad.setColorAt(0.0, c_top)
+                    top_grad.setColorAt(0.55, c_mid)
+                    top_grad.setColorAt(1.0, c_end)
+                    p.fillRect(QRectF(0.0, 0.0, float(w), top_h), top_grad)
+
+                bot_h = min(float(h), 48.0)
+                if bot_h > 0.0:
+                    y0 = float(h) - bot_h
+                    c_bot0 = QColor(theme.window)
+                    c_bot0.setAlpha(0x00)
+                    c_bot1 = QColor(theme.window)
+                    c_bot1.setAlpha(0xB8)
+                    bot_grad = QLinearGradient(0.0, y0, 0.0, float(h))
+                    bot_grad.setColorAt(0.0, c_bot0)
+                    bot_grad.setColorAt(1.0, c_bot1)
+                    p.fillRect(QRectF(0.0, y0, float(w), bot_h), bot_grad)
+
                 drawn_custom_wp = True
 
         if not drawn_custom_wp:
@@ -1368,6 +1397,8 @@ class MainWindow(QMainWindow):
         for col in range(self._table.columnCount()):
             item = QTableWidgetItem(filename if col == TasksPage.COL_FILENAME else "")
             item.setData(Qt.ItemDataRole.UserRole, task_id)
+            if col == TasksPage.COL_FILENAME and filename:
+                item.setToolTip(filename)
             self._table.setItem(row, col, item)
         self._ensure_progress_widget(task_id, row)
         self._task_rows[task_id] = row
@@ -1474,11 +1505,20 @@ class MainWindow(QMainWindow):
                     layers=layers,
                 )
                 self._refresh_history_page()
-        elif status == "待确认继续":
+        elif status in ("待开始", "排队中", "待确认继续") or status.startswith(
+            ("待开始", "排队", "等待", "待确认")
+        ):
             widget = self._ensure_progress_widget(task_id, row)
-            widget.stop_animation()
+            widget.set_waiting_state(status)
             if remark:
                 widget.setToolTip(remark)
+        else:
+            pct_match = re.search(r"(\d{1,3})\s*%", status or "")
+            if pct_match:
+                pct = max(0, min(100, int(pct_match.group(1))))
+                widget = self._ensure_progress_widget(task_id, row)
+                if widget.current_percent <= 0 and not widget.terminal_state:
+                    widget.update_state(pct, widget.completed_count, status)
 
         self._update_statistics()
         if _is_terminal_status(status):
@@ -1515,17 +1555,18 @@ class MainWindow(QMainWindow):
         else:
             item.setText(text)
 
+        if col in (TasksPage.COL_FILENAME, TasksPage.COL_ENGINE, TasksPage.COL_REMARK):
+            item.setToolTip(text)
+
         if col == TasksPage.COL_STATUS:
             # 状态列由 StatusPillDelegate 负责着色；这里只保留加粗语义
             font = item.font()
             font.setBold(True)
             item.setFont(font)
 
-    def _on_task_progress(self, task_id: str, status_text: str):
-        """保持兼容：仅在非终态且非“任务结束”时将进度写入备注列。"""
+    def _on_task_progress(self, task_id: str, status_text: str | int | float):
+        """保持兼容：仅在非终态下同步数值进度条或非“任务结束”文本到备注列。"""
         if task_id in self._removed_task_ids:
-            return
-        if not status_text or status_text.strip() == "任务结束":
             return
         row = self._task_rows.get(task_id)
         if row is None:
@@ -1534,7 +1575,16 @@ class MainWindow(QMainWindow):
         data_status = self._task_data.get(task_id, {}).get("status", "")
         if _is_terminal_status(current_status) or _is_terminal_status(data_status):
             return
-        self._set_cell(row, TasksPage.COL_REMARK, status_text)
+        if isinstance(status_text, (int, float)) and not isinstance(status_text, bool):
+            pct = int(round(status_text))
+            if pct == -1 or (0 <= pct <= 100):
+                widget = self._ensure_progress_widget(task_id, row)
+                widget.update_state(pct, widget.completed_count, current_status or "")
+            return
+        text = str(status_text or "").strip()
+        if not text or text == "任务结束":
+            return
+        self._set_cell(row, TasksPage.COL_REMARK, str(status_text))
 
     def _sync_task_rows(self):
         """重新同步 self._task_rows 映射。"""
@@ -2216,6 +2266,7 @@ class MainWindow(QMainWindow):
         self.tasks_page.update_confirm_start_state(pending_count, auto_confirm)
         self.tasks_page.btn_retry_failed.setEnabled(failed > 0)
         self.tasks_page.btn_abort_all.setEnabled(in_progress > 0)
+        self.tasks_page.drop_card.set_compact(total > 0)
         self.tasks_page.apply_status_filter()
 
     def _on_clean_finished_clicked(self):

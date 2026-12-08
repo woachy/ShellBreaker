@@ -353,6 +353,66 @@ class TestNestingLayers(unittest.TestCase):
         # 关键验证：无密码解压过程绝对不能发出“验证密码”状态
         self.assertNotIn("验证密码", recorded_statuses, f"无密码解压出现不合法的状态: {recorded_statuses}")
 
+    def test_case_9_nested_encrypted_cancel_password_fails_and_preserves_source(self):
+        """
+        Case 9: 外层无密伪装包解出内层加密归档后，用户取消密码输入：
+        必须标记整包“失败”并注明内层包名，绝不将未解压加密包伪装成“成功”交付，且绝不误删源文件。
+        """
+        import subprocess
+        from core.engine import SevenZipEngine, _find_bundled_sevenzip
+        from core.pipeline import ExtractionPipeline
+        from data.password_manager import PasswordManager
+
+        sevenzip_exe = _find_bundled_sevenzip()
+        self.assertIsNotNone(sevenzip_exe, "内置 7z.exe 应存在")
+
+        payload_txt = self.test_dir / "secret_payload.txt"
+        payload_txt.write_text("top secret nested data", encoding="utf-8")
+        inner_7z = self.test_dir / "alsbns_inner.7z"
+        cp = subprocess.run(
+            [sevenzip_exe, "a", "-t7z", "-p NestedSecret99!".replace(" ", ""), "-mhe=on", "-y", str(inner_7z), str(payload_txt)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cp.returncode, 0, f"创建加密内层 7z 失败: {cp.stderr}")
+        payload_txt.unlink()
+
+        # 外层伪装 .mp4（实质无密 ZIP 包裹加密 inner_7z）
+        outer_mp4 = self.test_dir / "alsbns_12.mp4"
+        with zipfile.ZipFile(outer_mp4, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(inner_7z, arcname="alsbns_inner.7z")
+        inner_7z.unlink()
+
+        orig_del_mode = self.cfg.get("delete_source_mode")
+        self.cfg.set("delete_source_mode", "permanent")
+        final_events: list[tuple[str, str]] = []
+        pwd_prompts: list[str] = []
+
+        try:
+            pm = PasswordManager()
+            pipeline = ExtractionPipeline(
+                engine=SevenZipEngine(sevenzip_exe),
+                engine_name="7-Zip",
+                sandbox=SandboxManager(),
+                password_manager=pm,
+                config=self.cfg,
+                on_status_changed=lambda tid, fn, st, eng, rem: final_events.append((st, rem)),
+                on_password_needed=lambda tid, name: pwd_prompts.append(name),
+                wait_for_password=lambda tid: None,  # 用户点击“取消”
+            )
+            ok = pipeline.process("task_c9", str(outer_mp4))
+
+            self.assertFalse(ok, "用户取消内层加密包密码后 process() 绝不可返回 True")
+            self.assertEqual(pwd_prompts, ["alsbns_inner.7z"])
+            self.assertEqual(final_events[-1][0], "失败")
+            self.assertIn("需要密码", final_events[-1][1])
+            self.assertIn("alsbns_inner.7z", final_events[-1][1])
+            # 严禁交付未解开的内层压缩包，且严禁误删外层源文件
+            self.assertFalse((self.test_dir / "alsbns_12").exists(), "取消密码后不应产出残缺交付目录")
+            self.assertTrue(outer_mp4.is_file(), "取消密码失败时严禁删除用户源文件")
+        finally:
+            self.cfg.set("delete_source_mode", orig_del_mode)
+
 
 if __name__ == "__main__":
     unittest.main()

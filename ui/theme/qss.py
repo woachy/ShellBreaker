@@ -102,32 +102,13 @@ QPushButton#NavToggleButton {
     border-radius: 0px;
     color: @text2;
     font-size: 13px;
-    text-align: left;
-    padding-left: 16px;
-    padding-right: 8px;
     min-height: 36px;
     outline: none;
-}
-
-QPushButton#NavToggleButton:hover {
-    background: @nav_hover;
-    color: @text;
-}
-
-QPushButton#NavToggleButton:pressed {
-    background: @nav_checked;
-    color: @text;
 }
 
 QPushButton#NavToggleButton:focus {
     outline: none;
     border: none;
-}
-
-QPushButton#NavToggleButton[collapsed="true"] {
-    padding-left: 0px;
-    padding-right: 0px;
-    text-align: center;
 }
 
 QLabel#NavSection {
@@ -139,41 +120,14 @@ QLabel#NavSection {
 QPushButton#NavItem {
     background: transparent;
     border: none;
-    border-left: 3px solid transparent;
     border-radius: 0px;
     color: @text2;
-    font-size: 13px;
-    text-align: left;
-    padding-left: 13px;
-    padding-right: 8px;
     outline: none;
-}
-
-QPushButton#NavItem:hover {
-    background: @nav_hover;
-    color: @text;
-}
-
-QPushButton#NavItem:checked {
-    background: @nav_checked;
-    border-left: 3px solid @accent;
-    color: @text;
-    font-weight: 600;
-}
-
-QPushButton#NavItem:checked:hover {
-    background: @nav_checked;
-}
-
-QPushButton#NavItem[collapsed="true"] {
-    padding-left: 0px;
-    padding-right: 0px;
-    text-align: center;
 }
 
 QPushButton#NavItem:focus {
     outline: none;
-    border-left: 3px solid transparent;
+    border: none;
 }
 
 /* ============ 页面文字 ============ */
@@ -257,6 +211,30 @@ QLabel#MonoText {
 }
 
 /* ============ 卡片 ============ */
+QFrame#HeaderPlate {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+}
+
+QFrame#HeaderPlate[plated="true"] {
+    background: @header_plate_surface;
+    border: 1px solid @header_plate_border;
+    border-radius: @card_radiuspx;
+}
+
+QFrame#SectionHeaderPlate {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+}
+
+QFrame#SectionHeaderPlate[plated="true"] {
+    background: @header_plate_surface;
+    border: 1px solid @header_plate_border;
+    border-radius: @card_radiuspx;
+}
+
 QFrame#Card,
 QFrame#GroupCard {
     background: @card_surface;
@@ -270,28 +248,32 @@ QFrame#RowDivider {
 }
 
 QFrame#StatusBar {
-    background: transparent;
+    background: @statusbar_surface;
     border: none;
-    border-top: 1px solid @divider;
+    border-top: 1px solid @statusbar_border;
 }
 
 /* ============ 拖放卡 ============ */
 QFrame#DropCard {
     background: @card_surface;
-    border: 1px dashed @card_border;
+    border: @drop_card_border_widthpx dashed @drop_card_border;
     border-radius: @card_radiuspx;
 }
 
 QFrame#DropCard:hover,
 QFrame#DropCard[drag="true"] {
     background: @accent_tint;
-    border: 1px dashed @accent;
+    border: @drop_card_border_widthpx dashed @accent;
 }
 
 QLabel#DropIconBox {
     background: @accent_tint;
     border: none;
     border-radius: 8px;
+}
+
+QFrame#DropCard[compact="true"] QLabel#DropIconBox {
+    border-radius: 6px;
 }
 
 /* 大号粗体（DropTitle / PageTitle / DialogTitle）的字号与字重由
@@ -386,6 +368,39 @@ QPushButton#Secondary:hover {
     background: @control_hover;
 }
 
+QPushButton#Secondary:disabled {
+    background: @row_hover;
+    color: @text3;
+    border-color: @divider;
+}
+
+QPushButton#Secondary[iconOnly="true"] {
+    padding: 0px;
+    min-width: 30px;
+    min-height: 30px;
+}
+
+QPushButton#LineEditClearButton {
+    background: transparent;
+    border: none;
+    border-radius: 3px;
+    min-height: 20px;
+    min-width: 20px;
+    padding: 0px;
+}
+
+QPushButton#LineEditClearButton:hover {
+    background: @control_hover;
+}
+
+QPushButton#LineEditClearButton:pressed {
+    background: @control_pressed;
+}
+
+QPushButton#LineEditClearButton:disabled {
+    background: transparent;
+}
+
 QPushButton#Subtle {
     background: transparent;
     border: 1px solid transparent;
@@ -478,6 +493,28 @@ QPushButton#RowMoreButton[danger="true"]:disabled {
     color: @text3;
 }
 
+QPushButton#RowMoreButton[actionRole="link"] {
+    color: @accent;
+}
+
+QPushButton#RowMoreButton[actionRole="link"]:hover {
+    background: @accent_tint;
+    border-color: @accent_tint;
+    color: @accent_hover;
+}
+
+QPushButton#RowMoreButton[actionRole="link"]:pressed {
+    background: @selection;
+    border-color: @accent;
+    color: @accent_pressed;
+}
+
+QPushButton#RowMoreButton[actionRole="link"]:disabled {
+    background: transparent;
+    border-color: transparent;
+    color: @text3;
+}
+
 QPushButton#IconButton {
     background: transparent;
     border: 1px solid transparent;
@@ -487,6 +524,29 @@ QPushButton#IconButton {
 
 QPushButton#IconButton:hover {
     background: @control_hover;
+}
+
+QPushButton#IconButton[inLineEdit="true"] {
+    background: transparent;
+    border: none;
+    border-radius: 3px;
+    min-height: 0px;
+    min-width: 0px;
+    padding: 0px;
+}
+
+QPushButton#IconButton[inLineEdit="true"]:hover {
+    background: @control_hover;
+    border: none;
+}
+
+QPushButton#IconButton[inLineEdit="true"]:pressed {
+    background: @control_pressed;
+    border: none;
+}
+
+QPushButton#IconButton[inLineEdit="true"]:focus {
+    border: none;
 }
 
 QPushButton#SpinStep {
@@ -593,7 +653,7 @@ QComboBox::down-arrow {
 QComboBox QAbstractItemView {
     background: @card;
     border: 1px solid @card_border;
-    border-radius: 4px;
+    border-radius: @card_radiuspx;
     color: @text;
     outline: none;
     padding: 4px;
@@ -622,6 +682,10 @@ QSpinBox::down-arrow {
 }
 
 /* ============ 滑块 ============ */
+QSlider:horizontal {
+    min-height: 22px;
+}
+
 QSlider::groove:horizontal {
     background: @progress_track;
     height: 4px;
@@ -634,18 +698,29 @@ QSlider::sub-page:horizontal {
     border-radius: 2px;
 }
 
+QSlider::add-page:horizontal {
+    background: @progress_track;
+    height: 4px;
+    border-radius: 2px;
+}
+
 QSlider::handle:horizontal {
-    background: @card;
-    border: 2px solid @accent;
+    background: @accent;
+    border: 2px solid @card;
     width: 14px;
     height: 14px;
-    margin: -6px 0px;
+    margin: -7px 0px;
     border-radius: 9px;
 }
 
 QSlider::handle:horizontal:hover {
-    border-color: @accent_hover;
-    background: @accent_tint;
+    background: @accent_hover;
+    border: 2px solid @card;
+}
+
+QSlider::handle:horizontal:pressed {
+    background: @accent_pressed;
+    border: 2px solid @card;
 }
 
 /* ============ 表格 ============ */
@@ -757,7 +832,7 @@ QScrollBar::sub-page:horizontal {
 QMenu {
     background: @card;
     border: 1px solid @card_border;
-    border-radius: 4px;
+    border-radius: @card_radiuspx;
     padding: 4px;
 }
 
@@ -812,7 +887,7 @@ QInputDialog QPushButton {
 QFrame#DialogCard {
     background: @card;
     border: 1px solid @card_border;
-    border-radius: 8px;
+    border-radius: @card_radiuspx;
 }
 
 /* DialogTitle 的字体在代码里设置，见 ui/theme/fonts.py 的说明 */

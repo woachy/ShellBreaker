@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QVBoxLayout,
     QWidget,
@@ -30,6 +31,7 @@ from ui.theme.icons import (
     ICON_CANCEL,
     ICON_CHECK,
     ICON_DELETE,
+    ICON_FILE,
     ICON_FOLDER,
     ICON_REFRESH,
     ICON_TASK,
@@ -37,9 +39,11 @@ from ui.theme.icons import (
     glyph_pixmap,
 )
 from ui.theme.theme_manager import get_current_theme
-from ui.theme.tokens import TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT
+from ui.theme.tokens import PAGE_MARGIN, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT
+from ui.widgets.action_button import SpacedPushButton
 from ui.widgets.content_dialog import ContentDialog
 from ui.widgets.drop_card import DropCard
+from ui.widgets.header_plate import HeaderPlate
 from ui.widgets.smooth_label import SmoothLabel
 from ui.widgets.status_bar import StatusBar
 from ui.widgets.status_pill import PrimaryTextDelegate, SecondaryTextDelegate, StatusPillDelegate
@@ -200,7 +204,7 @@ class TaskDetailDialog(ContentDialog):
 
         # ---- 底部按钮：[定位源文件]  <stretch>  [关闭] [立即重试] ----
         theme = get_current_theme()
-        self.btn_locate_source = QPushButton("定位源文件", self.card)
+        self.btn_locate_source = SpacedPushButton("定位源文件", self.card)
         self.btn_locate_source.setObjectName("Secondary")
         self.btn_locate_source.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_locate_source.setIcon(glyph_icon(ICON_FOLDER, theme.text2, 15))
@@ -269,25 +273,31 @@ class TasksPage(QWidget):
 
         content = QWidget(self)
         content_lay = QVBoxLayout(content)
-        content_lay.setContentsMargins(24, 8, 24, 14)
-        content_lay.setSpacing(12)
+        content_lay.setContentsMargins(PAGE_MARGIN, 8, PAGE_MARGIN, 14)
+        content_lay.setSpacing(0)
 
         # ---- 页头 ----
-        header = QVBoxLayout()
+        self.header_plate = HeaderPlate(content)
+        header = QVBoxLayout(self.header_plate)
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(2)
-        self.title_label = SmoothLabel("解压任务", self, get_current_theme().text)
+        header.setSpacing(5)
+        self.title_label = SmoothLabel("解压任务", self.header_plate, get_current_theme().text)
         self.title_label.setObjectName("PageTitle")
         self.title_label.setFont(display_font(28))
-        self.subtitle_label = QLabel("拖入文件或文件夹，自动识别伪装并逐层解压", self)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.subtitle_label = QLabel("拖入文件或文件夹，自动识别伪装并逐层解压", self.header_plate)
         self.subtitle_label.setObjectName("PageSubtitle")
+        self.subtitle_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         header.addWidget(self.title_label)
         header.addWidget(self.subtitle_label)
-        content_lay.addLayout(header)
+        self.header_plate.sync_plate()
+        content_lay.addWidget(self.header_plate)
+        content_lay.addSpacing(16)
 
         # ---- 拖放卡 ----
         self.drop_card = DropCard(self)
         content_lay.addWidget(self.drop_card)
+        content_lay.addSpacing(12)
 
         # ---- 任务卡 ----
         self.task_card = QFrame(self)
@@ -332,7 +342,7 @@ class TasksPage(QWidget):
         head_lay.addStretch(1)
 
         # ---- 批量控制按钮 ----
-        self.btn_confirm_start = QPushButton("确认开始", card_header)
+        self.btn_confirm_start = SpacedPushButton("确认开始", card_header)
         self.btn_confirm_start.setObjectName("PrimaryButton")
         self.btn_confirm_start.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_confirm_start.setFixedHeight(28)
@@ -341,7 +351,7 @@ class TasksPage(QWidget):
         self.btn_confirm_start.setVisible(False)
         head_lay.addWidget(self.btn_confirm_start, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_retry_failed = QPushButton("重试失败", card_header)
+        self.btn_retry_failed = SpacedPushButton("重试失败", card_header)
         self.btn_retry_failed.setObjectName("Subtle")
         self.btn_retry_failed.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_retry_failed.setFixedHeight(28)
@@ -350,7 +360,7 @@ class TasksPage(QWidget):
         self.btn_retry_failed.setToolTip("一键重新解压所有失败或中止的任务")
         head_lay.addWidget(self.btn_retry_failed, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_abort_all = QPushButton("全部中止", card_header)
+        self.btn_abort_all = SpacedPushButton("全部中止", card_header)
         self.btn_abort_all.setObjectName("DangerSubtle")
         self.btn_abort_all.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_abort_all.setFixedHeight(28)
@@ -359,7 +369,7 @@ class TasksPage(QWidget):
         self.btn_abort_all.setToolTip("中止全部正在进行与排队中的任务")
         head_lay.addWidget(self.btn_abort_all, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_clean_finished = QPushButton("清空已完成", card_header)
+        self.btn_clean_finished = SpacedPushButton("清空已完成", card_header)
         self.btn_clean_finished.setObjectName("Subtle")
         self.btn_clean_finished.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clean_finished.setFixedHeight(28)
@@ -453,6 +463,21 @@ class TasksPage(QWidget):
         self.empty_desc.setObjectName("EmptyDesc")
         self.empty_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_lay.addWidget(self.empty_desc)
+
+        empty_lay.addSpacing(8)
+        empty_btn_row = QHBoxLayout()
+        empty_btn_row.setContentsMargins(0, 0, 0, 0)
+        empty_btn_row.addStretch(1)
+        self.btn_empty_select_files = SpacedPushButton("选择文件", self.empty_widget)
+        self.btn_empty_select_files.setObjectName("Secondary")
+        self.btn_empty_select_files.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_empty_select_files.setFixedHeight(32)
+        self.btn_empty_select_files.setIconSize(QSize(15, 15))
+        self.btn_empty_select_files.setToolTip("选择待解压的压缩包或伪装文件")
+        self.btn_empty_select_files.clicked.connect(self.drop_card.btn_select_files.click)
+        empty_btn_row.addWidget(self.btn_empty_select_files)
+        empty_btn_row.addStretch(1)
+        empty_lay.addLayout(empty_btn_row)
         empty_lay.addStretch(1)
 
         self.table.installEventFilter(self)
@@ -576,6 +601,8 @@ class TasksPage(QWidget):
         self.btn_retry_failed.setIcon(glyph_icon(ICON_REFRESH, theme.text2, 14))
         self.btn_abort_all.setIcon(glyph_icon(ICON_CANCEL, theme.danger, 14))
         self.btn_clean_finished.setIcon(glyph_icon(ICON_DELETE, theme.text2, 15))
+        if hasattr(self, "btn_empty_select_files"):
+            self.btn_empty_select_files.setIcon(glyph_icon(ICON_FILE, theme.text2, 15))
         for btn in self.filter_buttons.values():
             btn.update()
         self._refresh_empty_icon()
@@ -639,18 +666,21 @@ class TasksPage(QWidget):
         """按总行数与筛选可见行数显示/隐藏空状态（不影响表头）。"""
         self._resize_empty()
         total = self.table.rowCount()
+        self.drop_card.set_compact(total > 0)
         if visible_count is None:
             visible_count = sum(1 for r in range(total) if not self.table.isRowHidden(r))
         if total == 0:
             self._hide_row_more_button()
             self.empty_title.setText("还没有任务")
             self.empty_desc.setText("进度详情、解压引擎与输出目录将在此实时呈现")
+            self.btn_empty_select_files.setVisible(True)
             self.empty_widget.setVisible(True)
             self.empty_widget.raise_()
         elif visible_count == 0:
             self._hide_row_more_button()
             self.empty_title.setText("当前筛选条件下无任务")
             self.empty_desc.setText("切换上方状态筛选可查看其他任务")
+            self.btn_empty_select_files.setVisible(False)
             self.empty_widget.setVisible(True)
             self.empty_widget.raise_()
         else:

@@ -30,6 +30,7 @@ from core.version import GITHUB_REPO, __version__
 from data.config_manager import ConfigManager
 from ui.theme.icons import ICON_CHECK, ICON_WARNING, glyph_pixmap
 from ui.theme.theme_manager import get_current_theme, get_theme_notifier, repolish
+from ui.widgets.action_button import SpacedPushButton
 from ui.widgets.content_dialog import ContentDialog
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -203,15 +204,15 @@ class UpdateDialog(ContentDialog):
         self.btn_later = self.btn_cancel
         self.btn_download.setMinimumWidth(124)
 
-        self.btn_ignore = QPushButton("忽略此版本", self.card)
+        self.btn_ignore = SpacedPushButton("忽略此版本", self.card)
         self.btn_ignore.setObjectName("Subtle")
         self.btn_ignore.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self.btn_manual = QPushButton("浏览器手动下载", self.card)
+        self.btn_manual = SpacedPushButton("浏览器手动下载", self.card)
         self.btn_manual.setObjectName("Secondary")
         self.btn_manual.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self.btn_open_folder = QPushButton("打开所在文件夹", self.card)
+        self.btn_open_folder = SpacedPushButton("打开所在文件夹", self.card)
         self.btn_open_folder.setObjectName("Primary")
         self.btn_open_folder.setMinimumWidth(124)
         self.btn_open_folder.setCursor(Qt.CursorShape.PointingHandCursor)

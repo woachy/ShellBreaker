@@ -87,12 +87,18 @@ class Tokens:
     nav_surface: str = ""
     bloom_primary: str = "#00000000"
     bloom_secondary: str = "#00000000"
-    card_radius: int = 4
+    card_radius: int = 8
     progress_bar: str = ""
     progress_cell: str = ""
     progress_track: str = ""
     caption_close_hover: str = "#C42B1C"
     caption_close_pressed: str = "#A92716"
+    header_plate_surface: str = "transparent"
+    header_plate_border: str = "transparent"
+    statusbar_surface: str = "transparent"
+    statusbar_border: str = "transparent"
+    drop_card_border: str = ""
+    drop_card_border_width: int = 1
 
     def __post_init__(self) -> None:
         if not self.card_surface:
@@ -105,6 +111,8 @@ class Tokens:
             object.__setattr__(self, "progress_cell", self.success)
         if not self.progress_track:
             object.__setattr__(self, "progress_track", self.divider)
+        if not self.drop_card_border:
+            object.__setattr__(self, "drop_card_border", self.card_border)
 
 
 LIGHT = Tokens(
@@ -148,12 +156,18 @@ LIGHT = Tokens(
     nav_surface="#F3F9FD",
     bloom_primary="#00000000",
     bloom_secondary="#00000000",
-    card_radius=4,
+    card_radius=8,
     progress_bar="#0E7490",
     progress_cell="#228B5B",
     progress_track="#E2ECF4",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
+    header_plate_surface="transparent",
+    header_plate_border="transparent",
+    statusbar_surface="transparent",
+    statusbar_border="#E7EFF6",
+    drop_card_border="#DCE7F1",
+    drop_card_border_width=1,
 )
 
 
@@ -187,8 +201,8 @@ DARK = Tokens(
     success_bg="#1E3A20",
     danger="#FF99A4",
     danger_bg="#3A1F22",
-    warning="#FCE100",
-    warning_bg="#3A3413",
+    warning="#E8C36A",
+    warning_bg="#332A18",
     neutral="#C5C5C5",
     neutral_bg="#2E363C",
     shadow="#0B0F12",
@@ -198,12 +212,18 @@ DARK = Tokens(
     nav_surface="#1B2228",
     bloom_primary="#00000000",
     bloom_secondary="#00000000",
-    card_radius=4,
+    card_radius=8,
     progress_bar="#5BC8D8",
     progress_cell="#47A876",
     progress_track="#334049",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
+    header_plate_surface="transparent",
+    header_plate_border="transparent",
+    statusbar_surface="transparent",
+    statusbar_border="#344048",
+    drop_card_border="#3A464F",
+    drop_card_border_width=1,
 )
 
 
@@ -254,6 +274,12 @@ MONET_WATERLILIES = Tokens(
     progress_track="#D8E4ED",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
+    header_plate_surface="transparent",
+    header_plate_border="transparent",
+    statusbar_surface="transparent",
+    statusbar_border="#DCE5EE",
+    drop_card_border="#CFDCE6",
+    drop_card_border_width=1,
 )
 
 
@@ -304,6 +330,12 @@ MONET_GIVERNY = Tokens(
     progress_track="#E0DFD3",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
+    header_plate_surface="transparent",
+    header_plate_border="transparent",
+    statusbar_surface="transparent",
+    statusbar_border="#E3E0D4",
+    drop_card_border="#D8D7CA",
+    drop_card_border_width=1,
 )
 
 
@@ -354,6 +386,12 @@ MONET_TWILIGHT = Tokens(
     progress_track="#343850",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
+    header_plate_surface="transparent",
+    header_plate_border="transparent",
+    statusbar_surface="transparent",
+    statusbar_border="#32354A",
+    drop_card_border="#3A3D54",
+    drop_card_border_width=1,
 )
 
 
@@ -366,7 +404,7 @@ DEFAULT_TOKENS = V2_LIGHT
 
 # ---- 尺寸常量（非颜色，供布局代码引用） ----
 TITLE_BAR_HEIGHT = 40
-NAV_WIDTH = 260
+NAV_WIDTH = 216
 NAV_COLLAPSED_WIDTH = 48
 NAV_COLLAPSE_THRESHOLD = 1008
 STATUS_BAR_HEIGHT = 36
@@ -376,7 +414,7 @@ CONTROL_HEIGHT = 32
 SETTING_ROW_HEIGHT = 64
 TABLE_ROW_HEIGHT = 44
 TABLE_HEADER_HEIGHT = 36
-CARD_RADIUS = 4
+CARD_RADIUS = 8
 DIALOG_WIDTH = 440
 
 FONT_FAMILIES = [

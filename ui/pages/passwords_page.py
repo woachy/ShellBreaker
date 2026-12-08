@@ -43,8 +43,9 @@ from ui.theme.icons import (
 )
 from ui.theme.theme_manager import ensure_theme, get_current_theme
 from ui.theme.tokens import DIALOG_WIDTH, MONO_FAMILIES, PAGE_MARGIN
-from ui.widgets.centered_column import CenteredColumn
+from ui.widgets.action_button import SpacedPushButton
 from ui.widgets.content_dialog import ContentDialog, ImportPreviewDialog
+from ui.widgets.header_plate import HeaderPlate
 from ui.widgets.smooth_label import SmoothLabel
 from ui.widgets.status_pill import PrimaryTextDelegate, SecondaryTextDelegate
 
@@ -128,39 +129,33 @@ class PasswordsPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self.centered = CenteredColumn(margins=(PAGE_MARGIN, 8, PAGE_MARGIN, 20), parent=self)
-        self.column = self.centered.body
-        self.column.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-        root.addWidget(self.centered)
-
-        col = QVBoxLayout(self.column)
-        col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(14)
+        content = QWidget(self)
+        self.column = content
+        col = QVBoxLayout(content)
+        col.setContentsMargins(PAGE_MARGIN, 8, PAGE_MARGIN, 20)
+        col.setSpacing(0)
+        root.addWidget(content, 1)
 
         # ---- 页头 ----
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 2)
-        header.setSpacing(12)
-        title_col = QVBoxLayout()
-        title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(2)
-        self.title_label = SmoothLabel("密码库", self.column, get_current_theme().text)
+        self.header_plate = HeaderPlate(content)
+        header = QVBoxLayout(self.header_plate)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(5)
+        self.title_label = SmoothLabel("密码库", self.header_plate, get_current_theme().text)
         self.title_label.setObjectName("PageTitle")
         self.title_label.setFont(display_font(28))
-        title_col.addWidget(self.title_label)
-        self.subtitle_label = QLabel("共 0 条密码 · 按使用频率排序", self.column)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.subtitle_label = QLabel("共 0 条密码 · 按使用频率排序", self.header_plate)
         self.subtitle_label.setObjectName("PageSubtitle")
-        title_col.addWidget(self.subtitle_label)
-        header.addLayout(title_col, 1)
-
-        self._btn_add = QPushButton("添加密码", self.column)
-        self._btn_add.setObjectName("Primary")
-        self._btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
-        header.addWidget(self._btn_add, 0, Qt.AlignmentFlag.AlignTop)
-        col.addLayout(header)
+        self.subtitle_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        header.addWidget(self.title_label)
+        header.addWidget(self.subtitle_label)
+        self.header_plate.sync_plate()
+        col.addWidget(self.header_plate)
+        col.addSpacing(16)
 
         # ---- 表格卡 ----
-        self.table_card = QFrame(self.column)
+        self.table_card = QFrame(content)
         self.table_card.setObjectName("Card")
         card = QVBoxLayout(self.table_card)
         card.setContentsMargins(0, 0, 0, 0)
@@ -170,40 +165,45 @@ class PasswordsPage(QWidget):
         head.setFixedHeight(48)
         head_lay = QHBoxLayout(head)
         head_lay.setContentsMargins(16, 0, 16, 0)
-        head_lay.setSpacing(8)
+        head_lay.setSpacing(6)
 
         self.card_title = SmoothLabel("全部密码", head, get_current_theme().text)
         self.card_title.setObjectName("CardTitle")
         self.card_title.setFont(text_font(14, QFont.Weight.DemiBold))
-        head_lay.addWidget(self.card_title)
+        head_lay.addWidget(self.card_title, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.count_badge = QLabel("0", head)
         self.count_badge.setObjectName("CountBadge")
         self.count_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.count_badge.setFixedHeight(18)
         self.count_badge.setMinimumWidth(22)
-        head_lay.addWidget(self.count_badge)
+        head_lay.addWidget(self.count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         head_lay.addStretch(1)
 
-        self._btn_import_clip = QPushButton("从剪贴板导入", head)
+        self._btn_add = SpacedPushButton("添加密码", head)
+        self._btn_add.setObjectName("Primary")
+        self._btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        head_lay.addWidget(self._btn_add, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._btn_import_clip = SpacedPushButton("从剪贴板导入", head)
         self._btn_import_clip.setObjectName("Subtle")
         self._btn_import_clip.setCursor(Qt.CursorShape.PointingHandCursor)
-        head_lay.addWidget(self._btn_import_clip)
+        head_lay.addWidget(self._btn_import_clip, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._btn_import_file = QPushButton("从文件导入", head)
+        self._btn_import_file = SpacedPushButton("从文件导入", head)
         self._btn_import_file.setObjectName("Subtle")
         self._btn_import_file.setCursor(Qt.CursorShape.PointingHandCursor)
-        head_lay.addWidget(self._btn_import_file)
+        head_lay.addWidget(self._btn_import_file, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._btn_delete = QPushButton("删除", head)
+        self._btn_delete = SpacedPushButton("删除", head)
         self._btn_delete.setObjectName("Subtle")
         self._btn_delete.setCursor(Qt.CursorShape.PointingHandCursor)
-        head_lay.addWidget(self._btn_delete)
+        head_lay.addWidget(self._btn_delete, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._btn_clear = QPushButton("清空", head)
+        self._btn_clear = SpacedPushButton("清空", head)
         self._btn_clear.setObjectName("DangerSubtle")
         self._btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
-        head_lay.addWidget(self._btn_clear)
+        head_lay.addWidget(self._btn_clear, 0, Qt.AlignmentFlag.AlignVCenter)
         card.addWidget(head)
 
         # ---- 搜索与掩码工具栏 ----
@@ -224,7 +224,7 @@ class PasswordsPage(QWidget):
         self.search_edit = self._search_edit
         toolbar_lay.addWidget(self._search_edit, 1)
 
-        self._btn_toggle_mask = QPushButton("隐藏明文", toolbar)
+        self._btn_toggle_mask = SpacedPushButton("隐藏明文", toolbar)
         self._btn_toggle_mask.setObjectName("Subtle")
         self._btn_toggle_mask.setCheckable(True)
         self._btn_toggle_mask.setChecked(False)
@@ -286,6 +286,29 @@ class PasswordsPage(QWidget):
         self.empty_desc.setObjectName("EmptyDesc")
         self.empty_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_lay.addWidget(self.empty_desc)
+
+        self.empty_actions = QWidget(self.empty_widget)
+        actions_lay = QHBoxLayout(self.empty_actions)
+        actions_lay.setContentsMargins(0, 8, 0, 0)
+        actions_lay.setSpacing(8)
+        actions_lay.addStretch(1)
+
+        self.btn_empty_add = SpacedPushButton("添加密码", self.empty_actions)
+        self.btn_empty_add.setObjectName("Primary")
+        self.btn_empty_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_empty_add.setFixedHeight(32)
+        self.btn_empty_add.setIconSize(QSize(15, 15))
+        actions_lay.addWidget(self.btn_empty_add)
+
+        self.btn_empty_import_clip = SpacedPushButton("从剪贴板导入", self.empty_actions)
+        self.btn_empty_import_clip.setObjectName("Secondary")
+        self.btn_empty_import_clip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_empty_import_clip.setFixedHeight(32)
+        self.btn_empty_import_clip.setIconSize(QSize(15, 15))
+        actions_lay.addWidget(self.btn_empty_import_clip)
+
+        actions_lay.addStretch(1)
+        empty_lay.addWidget(self.empty_actions)
         empty_lay.addStretch(1)
         self.empty_widget.hide()
 
@@ -295,6 +318,8 @@ class PasswordsPage(QWidget):
         # ---- 信号 ----
         self._btn_add.clicked.connect(self._on_add)
         self._btn_import_clip.clicked.connect(self._on_import_clipboard)
+        self.btn_empty_add.clicked.connect(lambda _checked=False: self._on_add())
+        self.btn_empty_import_clip.clicked.connect(lambda _checked=False: self._on_import_clipboard())
         self._btn_import_file.clicked.connect(self._on_import_file)
         self._btn_delete.clicked.connect(self._on_delete)
         self._btn_clear.clicked.connect(self._on_clear)
@@ -314,6 +339,10 @@ class PasswordsPage(QWidget):
         self._search_action.setIcon(glyph_icon(ICON_SEARCH, theme.text3, 14))
         mask_glyph = ICON_EYE if self._masked else _ICON_EYE_MASK
         self._btn_toggle_mask.setIcon(glyph_icon(mask_glyph, theme.text2, 15))
+        if hasattr(self, "btn_empty_add"):
+            self.btn_empty_add.setIcon(glyph_icon(ICON_ADD, theme.accent_text, 15))
+        if hasattr(self, "btn_empty_import_clip"):
+            self.btn_empty_import_clip.setIcon(glyph_icon(ICON_PASTE, theme.text2, 15))
         self._refresh_empty_icon()
 
     def _refresh_empty_icon(self):
@@ -408,12 +437,14 @@ class PasswordsPage(QWidget):
         if total == 0:
             self.empty_title.setText("还没有保存的密码")
             self.empty_desc.setText("从剪贴板或文件导入，或在解压时自动学习保存")
+            self.empty_actions.setVisible(True)
             self.empty_widget.setVisible(True)
             self._resize_empty()
             self.empty_widget.raise_()
         elif visible_count == 0:
             self.empty_title.setText("没有匹配的密码")
             self.empty_desc.setText("尝试调整或清空上方搜索关键词")
+            self.empty_actions.setVisible(False)
             self.empty_widget.setVisible(True)
             self._resize_empty()
             self.empty_widget.raise_()
