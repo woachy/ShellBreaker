@@ -543,12 +543,12 @@ def _build_monet_tokens_from_hues(h1: float, h2: float, is_dark: bool) -> Tokens
         progress_track=progress_track,
         caption_close_hover="#C42B1C",
         caption_close_pressed="#A92716",
-        header_plate_surface="transparent",
-        header_plate_border="transparent",
-        statusbar_surface="transparent",
-        statusbar_border=divider,
+        header_plate_surface=card_surface,
+        header_plate_border=card_border,
+        statusbar_surface=card_surface,
+        statusbar_border=card_border,
         drop_card_border=card_border,
-        drop_card_border_width=1,
+        drop_card_border_width=2,
     )
 
 
@@ -649,16 +649,19 @@ def build_custom_wallpaper_monet_tokens() -> Tokens:
 
     h1, h2 = hues if hues is not None else _CUSTOM_DEFAULT_HUES
     base = _build_monet_tokens_from_hues(h1, h2, is_dark=False)
+    # 30% 低遮罩壁纸下保证无框分组说明等次级文字具备更高 WCAG AA 对比度
+    custom_text2 = _ensure_contrast_hex(0.35, 0.024, h1, base.card, min_ratio=7.0, darken=True)
     tokens = dataclasses.replace(
         base,
         name="monet_custom_wallpaper",
+        text2=custom_text2,
         card_surface=_with_alpha(base.card, 0xEA),
         nav_surface=_with_alpha(base.nav, 0xE0),
         header_plate_surface=_with_alpha(base.card, 0xDF),
         header_plate_border=_with_alpha(base.card_border, 0xA8),
         statusbar_surface=_with_alpha(base.card, 0xEE),
         statusbar_border=base.card_border,
-        drop_card_border=_with_alpha(base.accent, 0xC8),
+        drop_card_border=base.card_border,
         drop_card_border_width=2,
     )
     _CUSTOM_TOKENS_CACHE[cache_key] = tokens

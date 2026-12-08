@@ -1,7 +1,9 @@
-"""页头/分组标题雾面底板容器：仅在存在 header_plate_surface 时启用半透明衬底与内边距。
+"""页头雾面底板容器：仅在存在 header_plate_surface 时为页面大标题启用半透明衬底与内边距。
 
-非自定义壁纸主题下保持 zero-padding、zero-border 透明容器，确保各页面标题左缘 X 坐标
-与非壁纸主题下的既有排版 100% 一致。
+- 页面大标题（``section=False``，``QFrame#HeaderPlate``）：在自定义壁纸等配置了
+  ``header_plate_surface`` 的主题下启用雾面底板与 ``(16, 10, 16, 12)`` 内边距；
+- 设置页分组子标题（``section=True``，``QFrame#SectionHeaderPlate``）：全主题保持
+  zero-padding、zero-border 透明无框裸标题，确保左缘与下方设置卡片左外缘严格平齐。
 """
 from __future__ import annotations
 
@@ -13,12 +15,12 @@ from ui.theme.theme_manager import get_current_theme, get_theme_notifier, repoli
 
 
 class HeaderPlate(QFrame):
-    """自适应主题的页头（或分组标题）托底卡片容器。"""
+    """自适应主题的页头托底卡片容器（section=True 时恒为透明无框容器）。"""
 
     def __init__(self, parent: QWidget | None = None, *, section: bool = False):
         super().__init__(parent)
         self._section = bool(section)
-        self._plated_margins = (12, 8, 12, 8) if self._section else (16, 10, 16, 12)
+        self._plated_margins = (0, 0, 0, 0) if self._section else (16, 10, 16, 12)
         self.setObjectName("SectionHeaderPlate" if self._section else "HeaderPlate")
         self.setProperty("plated", "false")
         self._bind_theme_notifier()
@@ -45,7 +47,7 @@ class HeaderPlate(QFrame):
     def sync_plate(self) -> None:
         theme = get_current_theme()
         surface = str(getattr(theme, "header_plate_surface", "transparent") or "transparent").strip().lower()
-        is_plated = surface not in ("", "transparent", "#00000000")
+        is_plated = (not self._section) and (surface not in ("", "transparent", "#00000000"))
         target_prop = "true" if is_plated else "false"
         if self.property("plated") != target_prop:
             self.setProperty("plated", target_prop)
@@ -53,7 +55,12 @@ class HeaderPlate(QFrame):
         lay = self.layout()
         if lay is not None:
             margins = self._plated_margins if is_plated else (0, 0, 0, 0)
-            if lay.contentsMargins().left() != margins[0] or lay.contentsMargins().top() != margins[1]:
+            if (
+                lay.contentsMargins().left() != margins[0]
+                or lay.contentsMargins().top() != margins[1]
+                or lay.contentsMargins().right() != margins[2]
+                or lay.contentsMargins().bottom() != margins[3]
+            ):
                 lay.setContentsMargins(*margins)
         self.update()
 

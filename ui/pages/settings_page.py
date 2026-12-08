@@ -5,7 +5,7 @@ import os
 import weakref
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPaintEvent, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -335,6 +335,39 @@ class SettingsPage(QWidget):
         self._theme_cb = _on_theme
         get_theme_notifier().theme_changed.connect(self._theme_cb)
 
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._sync_scroll_right_margin()
+        if hasattr(self, "custom_wallpaper_panel") and self.custom_wallpaper_panel.isVisible():
+            self._sync_custom_wallpaper_ui()
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_scroll_right_margin()
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        sb = self.scroll.verticalScrollBar() if hasattr(self, "scroll") else None
+        if watched is sb and event.type() in (
+            QEvent.Type.Show,
+            QEvent.Type.Hide,
+            QEvent.Type.Resize,
+        ):
+            self._sync_scroll_right_margin()
+        return super().eventFilter(watched, event)
+
+    def _sync_scroll_right_margin(self) -> None:
+        """扣除可见垂直滚动条宽度，使设置页 HeaderPlate 与卡片右外缘与其余三页 0px 对齐。"""
+        col = getattr(self, "_col_layout", None)
+        scroll = getattr(self, "scroll", None)
+        if col is None or scroll is None:
+            return
+        sb = scroll.verticalScrollBar()
+        sb_w = sb.width() if (sb is not None and sb.isVisible()) else 0
+        right_margin = max(0, PAGE_MARGIN - sb_w)
+        m = col.contentsMargins()
+        if m.right() != right_margin:
+            col.setContentsMargins(PAGE_MARGIN, 8, right_margin, 24)
+
     def hideEvent(self, event):  # noqa: N802
         self._flush_pending_save()
         super().hideEvent(event)
@@ -372,6 +405,11 @@ class SettingsPage(QWidget):
         col = QVBoxLayout(holder)
         col.setContentsMargins(PAGE_MARGIN, 8, PAGE_MARGIN, 24)
         col.setSpacing(16)
+        self._col_layout = col
+        vsb = self.scroll.verticalScrollBar()
+        if vsb is not None:
+            vsb.installEventFilter(self)
+            vsb.rangeChanged.connect(lambda _min, _max: self._sync_scroll_right_margin())
 
         # ---- 页头 ----
         self.header_plate = HeaderPlate(self.column)
@@ -609,7 +647,7 @@ class SettingsPage(QWidget):
 
         self.btn_clear_wallpaper = SpacedPushButton("清除", wp_file_ctrl)
         self.btn_clear_wallpaper.setObjectName("Subtle")
-        self.btn_clear_wallpaper.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_wallpaper.setCursor(Qt.CursorShape.ArrowCursor)
         self.btn_clear_wallpaper.setFixedHeight(30)
         self.btn_clear_wallpaper.setEnabled(False)
         wp_file_ctrl_lay.addWidget(self.btn_clear_wallpaper, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1145,10 +1183,12 @@ class SettingsPage(QWidget):
             self.lbl_wallpaper_name.setText(resolved.name)
             self.lbl_wallpaper_name.setToolTip(str(resolved))
             self.btn_clear_wallpaper.setEnabled(True)
+            self.btn_clear_wallpaper.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             self.lbl_wallpaper_name.setText("未选择图片（使用默认浅色拾色）")
             self.lbl_wallpaper_name.setToolTip("")
             self.btn_clear_wallpaper.setEnabled(False)
+            self.btn_clear_wallpaper.setCursor(Qt.CursorShape.ArrowCursor)
 
         raw_mask = data.get("custom_wallpaper_mask_opacity", 72)
         try:

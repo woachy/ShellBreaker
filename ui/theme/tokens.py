@@ -93,12 +93,12 @@ class Tokens:
     progress_track: str = ""
     caption_close_hover: str = "#C42B1C"
     caption_close_pressed: str = "#A92716"
-    header_plate_surface: str = "transparent"
-    header_plate_border: str = "transparent"
-    statusbar_surface: str = "transparent"
-    statusbar_border: str = "transparent"
+    header_plate_surface: str = ""
+    header_plate_border: str = ""
+    statusbar_surface: str = ""
+    statusbar_border: str = ""
     drop_card_border: str = ""
-    drop_card_border_width: int = 1
+    drop_card_border_width: int = 2
 
     def __post_init__(self) -> None:
         if not self.card_surface:
@@ -111,6 +111,14 @@ class Tokens:
             object.__setattr__(self, "progress_cell", self.success)
         if not self.progress_track:
             object.__setattr__(self, "progress_track", self.divider)
+        if not self.header_plate_surface:
+            object.__setattr__(self, "header_plate_surface", self.card_surface)
+        if not self.header_plate_border:
+            object.__setattr__(self, "header_plate_border", self.card_border)
+        if not self.statusbar_surface:
+            object.__setattr__(self, "statusbar_surface", self.card_surface)
+        if not self.statusbar_border:
+            object.__setattr__(self, "statusbar_border", self.card_border)
         if not self.drop_card_border:
             object.__setattr__(self, "drop_card_border", self.card_border)
 
@@ -162,12 +170,12 @@ LIGHT = Tokens(
     progress_track="#E2ECF4",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
-    header_plate_surface="transparent",
-    header_plate_border="transparent",
-    statusbar_surface="transparent",
-    statusbar_border="#E7EFF6",
+    header_plate_surface="#FFFFFF",
+    header_plate_border="#DCE7F1",
+    statusbar_surface="#FFFFFF",
+    statusbar_border="#DCE7F1",
     drop_card_border="#DCE7F1",
-    drop_card_border_width=1,
+    drop_card_border_width=2,
 )
 
 
@@ -218,12 +226,12 @@ DARK = Tokens(
     progress_track="#334049",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
-    header_plate_surface="transparent",
-    header_plate_border="transparent",
-    statusbar_surface="transparent",
-    statusbar_border="#344048",
+    header_plate_surface="#262E34",
+    header_plate_border="#3A464F",
+    statusbar_surface="#262E34",
+    statusbar_border="#3A464F",
     drop_card_border="#3A464F",
-    drop_card_border_width=1,
+    drop_card_border_width=2,
 )
 
 
@@ -274,12 +282,12 @@ MONET_WATERLILIES = Tokens(
     progress_track="#D8E4ED",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
-    header_plate_surface="transparent",
-    header_plate_border="transparent",
-    statusbar_surface="transparent",
-    statusbar_border="#DCE5EE",
+    header_plate_surface="#D8F9FBFD",
+    header_plate_border="#CFDCE6",
+    statusbar_surface="#D8F9FBFD",
+    statusbar_border="#CFDCE6",
     drop_card_border="#CFDCE6",
-    drop_card_border_width=1,
+    drop_card_border_width=2,
 )
 
 
@@ -330,12 +338,12 @@ MONET_GIVERNY = Tokens(
     progress_track="#E0DFD3",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
-    header_plate_surface="transparent",
-    header_plate_border="transparent",
-    statusbar_surface="transparent",
-    statusbar_border="#E3E0D4",
+    header_plate_surface="#D8FCFBF7",
+    header_plate_border="#D8D7CA",
+    statusbar_surface="#D8FCFBF7",
+    statusbar_border="#D8D7CA",
     drop_card_border="#D8D7CA",
-    drop_card_border_width=1,
+    drop_card_border_width=2,
 )
 
 
@@ -386,12 +394,12 @@ MONET_TWILIGHT = Tokens(
     progress_track="#343850",
     caption_close_hover="#C42B1C",
     caption_close_pressed="#A92716",
-    header_plate_surface="transparent",
-    header_plate_border="transparent",
-    statusbar_surface="transparent",
-    statusbar_border="#32354A",
+    header_plate_surface="#C4252736",
+    header_plate_border="#3A3D54",
+    statusbar_surface="#C4252736",
+    statusbar_border="#3A3D54",
     drop_card_border="#3A3D54",
-    drop_card_border_width=1,
+    drop_card_border_width=2,
 )
 
 

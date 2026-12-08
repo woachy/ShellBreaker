@@ -907,7 +907,7 @@ class TestMediumHardeningAndVersion:
             page.close()
 
     def test_version_single_source_and_cli_version_zero_log_side_effect(self, tmp_path):
-        assert __version__ == "1.3.1"
+        assert __version__ == "1.3.2"
         assert APP_NAME == "ShellBreaker"
         assert DISPLAY_NAME == "便捷解压"
         assert GITHUB_REPO == "woachy/ShellBreaker"

@@ -229,12 +229,6 @@ QFrame#SectionHeaderPlate {
     border-radius: 0px;
 }
 
-QFrame#SectionHeaderPlate[plated="true"] {
-    background: @header_plate_surface;
-    border: 1px solid @header_plate_border;
-    border-radius: @card_radiuspx;
-}
-
 QFrame#Card,
 QFrame#GroupCard {
     background: @card_surface;
@@ -254,16 +248,18 @@ QFrame#StatusBar {
 }
 
 /* ============ 拖放卡 ============ */
+/* 常态与普通卡片一致（1px 实线边框，隐藏虚线）；仅拖拽文件悬停时切换为 2px 强调色虚线框 */
 QFrame#DropCard {
     background: @card_surface;
-    border: @drop_card_border_widthpx dashed @drop_card_border;
+    border: 1px solid @drop_card_border;
     border-radius: @card_radiuspx;
+    padding: 1px;
 }
 
-QFrame#DropCard:hover,
 QFrame#DropCard[drag="true"] {
     background: @accent_tint;
     border: @drop_card_border_widthpx dashed @accent;
+    padding: 0px;
 }
 
 QLabel#DropIconBox {
@@ -419,6 +415,7 @@ QPushButton#Subtle:pressed {
 
 QPushButton#Subtle:disabled {
     background: transparent;
+    border-color: transparent;
     color: @text3;
 }
 
