@@ -1444,7 +1444,10 @@ class MainWindow(QMainWindow):
         if _is_terminal_status(status):
             self._ensure_progress_widget(task_id, row).set_terminal_state(status)
             self._dismiss_modal_for_task(task_id)
-            was_never_started = (prev_status == "待开始") or (remark == "待开始任务已中止")
+            was_never_started = (
+                (status == "已中止" and prev_status == "待开始")
+                or (remark == "待开始任务已中止")
+            )
             if (
                 "跳过" not in status
                 and not was_never_started
@@ -1739,12 +1742,16 @@ class MainWindow(QMainWindow):
                 if tid:
                     in_progress_ids.append(tid)
             if (
-                st.startswith("失败")
-                or "失败" in st
-                or "缺失分卷" in st
-                or "跳过" in st
-                or "中止" in st
-            ) and src_exists:
+                not is_sec_vol
+                and (
+                    st.startswith("失败")
+                    or "失败" in st
+                    or "缺失分卷" in st
+                    or "跳过" in st
+                    or "中止" in st
+                )
+                and src_exists
+            ):
                 retryable_pairs.append((r, tid))
             if _is_terminal_status(st):
                 removable_pairs.append((r, tid))
@@ -1921,9 +1928,9 @@ class MainWindow(QMainWindow):
         act_abort = menu.addAction(glyph_icon(ICON_CLEAN, theme.danger, 16), "中止解压")
         act_abort.setEnabled(is_in_progress)
 
-        # 5. 重新解压（兼容既有测试：仅失败/跳过/中止行启用，"成功" 与 "待开始" 保持禁用）
+        # 5. 重新解压（兼容既有测试：仅失败/非副卷跳过/中止行启用，"成功" 与 "待开始" 保持禁用）
         act_retry = menu.addAction(glyph_icon(ICON_REFRESH, theme.text2, 16), "重新解压")
-        can_retry = (not is_pending) and is_detail_row and has_valid_src
+        can_retry = (not is_pending) and is_detail_row and (not is_secondary_vol) and has_valid_src
         act_retry.setEnabled(can_retry)
 
         # 6. 从列表中移除（终态或待开始可用，运行中禁用）
@@ -1934,18 +1941,26 @@ class MainWindow(QMainWindow):
         if not selected_action:
             return
 
+        # 阻塞菜单期间行索引或任务状态可能因后台信号/删行而变化，按 task_id 重新校准
+        cur_row = self._resolve_row_for_task(task_id, row)
+        if cur_row is None:
+            return
+        cur_status = self._get_cell_text(cur_row, TasksPage.COL_STATUS)
+        cur_is_pending = cur_status == "待开始"
+        cur_is_terminal = _is_terminal_status(cur_status)
+
         action_data = selected_action.data()
         if isinstance(action_data, tuple) and len(action_data) == 2 and action_data[0] == "switch_engine":
             chosen_etype = action_data[1]
-            if is_pending:
+            if cur_is_pending:
                 self._task_queue.set_task_overrides(task_id, engine_override=chosen_etype)
                 self._update_statistics()
-            else:
-                self._retry_task(row, task_id, engine_override=chosen_etype)
+            elif cur_is_terminal:
+                self._retry_task(cur_row, task_id, engine_override=chosen_etype)
             return
 
         if act_confirm_one is not None and selected_action == act_confirm_one:
-            if hasattr(self._task_queue, "confirm_pending_tasks"):
+            if cur_is_pending and hasattr(self._task_queue, "confirm_pending_tasks"):
                 self._task_queue.confirm_pending_tasks([task_id])
             self._update_statistics()
 
@@ -1964,43 +1979,68 @@ class MainWindow(QMainWindow):
             logger.info(f"已复制路径到剪贴板: {copy_candidate}")
 
         elif act_detail is not None and selected_action == act_detail:
-            self._show_task_detail_dialog(row)
+            self._show_task_detail_dialog(cur_row)
 
         elif act_include_pending is not None and selected_action == act_include_pending:
-            self._include_skipped_task_as_pending(row, task_id)
+            self._include_skipped_task_as_pending(cur_row, task_id)
 
         elif selected_action == act_override_out:
+            if not (cur_is_pending or cur_is_terminal):
+                return
             initial_dir = ov_out or (os.path.dirname(src_path) if src_path else "")
             chosen_dir = QFileDialog.getExistingDirectory(
                 self, "选择此任务的独立输出目录", initial_dir
             )
             if not chosen_dir:
                 return
+            cur_row = self._resolve_row_for_task(task_id, cur_row)
+            if cur_row is None:
+                return
+            cur_status = self._get_cell_text(cur_row, TasksPage.COL_STATUS)
             clean_dir = os.path.normpath(os.path.abspath(chosen_dir))
-            if is_pending:
+            if cur_status == "待开始":
                 self._task_queue.set_task_overrides(task_id, output_dir_override=clean_dir)
                 self._update_statistics()
-            else:
-                self._retry_task(row, task_id, output_dir_override=clean_dir)
+            elif _is_terminal_status(cur_status):
+                self._retry_task(cur_row, task_id, output_dir_override=clean_dir)
 
         elif act_reset_out is not None and selected_action == act_reset_out:
-            self._task_queue.set_task_overrides(task_id, output_dir_override=None)
-            self._update_statistics()
+            if cur_is_pending:
+                self._task_queue.set_task_overrides(task_id, output_dir_override=None)
+                self._update_statistics()
 
         elif selected_action == act_abort:
             self._abort_task(task_id)
 
         elif selected_action == act_retry:
-            self._retry_task(row, task_id)
+            if cur_is_terminal:
+                self._retry_task(cur_row, task_id)
 
         elif selected_action == act_remove:
-            self._remove_task_row(row, task_id)
+            if cur_is_terminal or cur_is_pending:
+                self._remove_task_row(cur_row, task_id)
 
     def _abort_task(self, task_id: str):
         """中止指定的任务并关闭该任务关联的活跃/排队模态弹窗。"""
         logger.info(f"UI 触发中止任务: {task_id}")
         self._task_queue.abort_task(task_id)
         self._dismiss_modal_for_task(task_id)
+
+    def _resolve_row_for_task(self, task_id: str | None, fallback_row: int) -> int | None:
+        """按 task_id 动态解析最新表格行号（兼容直接 insertRow 未写 _task_rows 的测试场景）。"""
+        if task_id:
+            if task_id in self._removed_task_ids:
+                return None
+            mapped = self._task_rows.get(task_id)
+            if mapped is not None and 0 <= mapped < self._table.rowCount():
+                return mapped
+            for r in range(self._table.rowCount()):
+                it = self._table.item(r, TasksPage.COL_FILENAME)
+                if it is not None and it.data(Qt.ItemDataRole.UserRole) == task_id:
+                    return r
+        if 0 <= fallback_row < self._table.rowCount():
+            return fallback_row
+        return None
 
     def _retry_task(
         self,
@@ -2012,6 +2052,10 @@ class MainWindow(QMainWindow):
         output_dir_override: str | None = None,
     ) -> bool:
         """重新解压任务（支持单任务引擎与输出目录覆写）。"""
+        resolved_row = self._resolve_row_for_task(task_id, row)
+        if resolved_row is None:
+            return False
+        row = resolved_row
         src_path = self._resolve_task_src_path(task_id)
         if not src_path or not os.path.exists(src_path):
             if not silent_missing:

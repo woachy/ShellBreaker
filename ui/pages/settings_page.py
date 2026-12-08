@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import weakref
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
@@ -312,7 +313,26 @@ class SettingsPage(QWidget):
         self.reload_from_config()
         self._is_loading = False
 
-        get_theme_notifier().theme_changed.connect(self._on_theme_changed)
+        self._bind_theme_notifier()
+
+    def _bind_theme_notifier(self) -> None:
+        page_ref = weakref.ref(self)
+
+        def _on_theme(mode: str) -> None:
+            inst = page_ref()
+            if inst is None:
+                try:
+                    get_theme_notifier().theme_changed.disconnect(_on_theme)
+                except (RuntimeError, TypeError):
+                    pass
+                return
+            try:
+                inst._on_theme_changed(mode)
+            except RuntimeError:
+                pass
+
+        self._theme_cb = _on_theme
+        get_theme_notifier().theme_changed.connect(self._theme_cb)
 
     def hideEvent(self, event):  # noqa: N802
         self._flush_pending_save()
@@ -323,10 +343,13 @@ class SettingsPage(QWidget):
         self._save_timer.stop()
         self._reload_timer.stop()
         self._reset_status_timer.stop()
-        try:
-            get_theme_notifier().theme_changed.disconnect(self._on_theme_changed)
-        except (RuntimeError, TypeError):
-            pass
+        cb = getattr(self, "_theme_cb", None)
+        if cb is not None:
+            try:
+                get_theme_notifier().theme_changed.disconnect(cb)
+            except (RuntimeError, TypeError):
+                pass
+            self._theme_cb = None
         super().closeEvent(event)
 
     # ------------------------------------------------------------------ UI
@@ -1221,7 +1244,9 @@ class SettingsPage(QWidget):
             return
         self.apply_custom_wallpaper_file(selected)
 
-    def _on_clear_wallpaper_clicked(self):
+    @staticmethod
+    def _remove_custom_wallpaper_files() -> None:
+        """删除配置目录下的自定义壁纸缓存文件（.png / .jpg）。"""
         data_dir = Path(cfg_mod.CONFIG_PATH).parent
         for ext in (".png", ".jpg"):
             candidate = data_dir / f"custom_wallpaper{ext}"
@@ -1230,6 +1255,9 @@ class SettingsPage(QWidget):
                     candidate.unlink()
                 except OSError:
                     pass
+
+    def _on_clear_wallpaper_clicked(self):
+        self._remove_custom_wallpaper_files()
         self._config.set("custom_wallpaper_path", "")
         self._config.save()
         invalidate_wallpaper_cache()
@@ -1337,6 +1365,7 @@ class SettingsPage(QWidget):
         if self._save_timer.isActive():
             self._save_timer.stop()
         self._save_dirty = False
+        self._remove_custom_wallpaper_files()
         self._config.reset_defaults()
         invalidate_wallpaper_cache()
         self.reload_from_config()

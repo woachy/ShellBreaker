@@ -33,6 +33,11 @@ class SettingsDialog(QDialog):
         self._spin_scan_depth = self.page.spin_scan_depth
         self._spin_min_size_mb = self.page.spin_min_size
 
+    def closeEvent(self, event):  # noqa: N802
+        if hasattr(self, "page") and self.page is not None:
+            self.page.close()
+        super().closeEvent(event)
+
     def _on_save(self) -> bool:
         """兼容旧接口：总是写回当前控件值。"""
         ok = self.page.flush()

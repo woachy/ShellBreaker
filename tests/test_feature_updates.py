@@ -9,6 +9,7 @@ import sys
 import json
 import time
 import shutil
+import tempfile
 import zipfile
 import threading
 from unittest.mock import patch
@@ -23,9 +24,9 @@ from PySide6.QtCore import QPoint, Qt
 
 app = QApplication.instance() or QApplication(sys.argv)
 
+import core.sandbox as sandbox_mod
 from core.sandbox import (
     SandboxManager,
-    SANDBOX_ROOT,
     is_primary_part,
     is_secondary_volume,
     get_part_group,
@@ -47,10 +48,7 @@ class TestFeature1DeleteSourceAndVolumes(unittest.TestCase):
     """功能一测试：源文件回收站删除与分卷识别/过滤。"""
 
     def setUp(self):
-        self.scratch = PROJECT_ROOT / "tests" / "test_scratch_f1"
-        if self.scratch.exists():
-            shutil.rmtree(self.scratch, ignore_errors=True)
-        self.scratch.mkdir(parents=True, exist_ok=True)
+        self.scratch = Path(tempfile.mkdtemp(prefix="sb_f1_"))
 
         self.cfg = ConfigManager()
         self._orig_del = self.cfg.get("delete_source_after_extract")
@@ -612,13 +610,21 @@ class TestFeatureUIComponents(unittest.TestCase):
         dialog = self.SettingsDialog()
         self.assertFalse(dialog._cb_delete_source.isChecked())
 
-        dialog._cb_delete_source.setChecked(True)
-        dialog._on_save()
-        self.assertTrue(self.cfg.get("delete_source_after_extract"))
+        try:
+            dialog._cb_delete_source.setChecked(True)
+            dialog._on_save()
+            self.assertTrue(self.cfg.get("delete_source_after_extract"))
+        finally:
+            dialog.close()
+            dialog.deleteLater()
 
         # 再次打开应保持勾选
         dialog2 = self.SettingsDialog()
-        self.assertTrue(dialog2._cb_delete_source.isChecked())
+        try:
+            self.assertTrue(dialog2._cb_delete_source.isChecked())
+        finally:
+            dialog2.close()
+            dialog2.deleteLater()
 
     def test_main_window_quick_toggle_sync(self):
         """测试主窗口状态栏快捷勾选框与 ConfigManager 实时联动。"""
@@ -878,10 +884,7 @@ class TestFeatureAbortExtraction(unittest.TestCase):
     """新特性测试：中止解压与重新解压全流程验证。"""
 
     def setUp(self):
-        self.scratch = PROJECT_ROOT / "tests" / "test_scratch_abort"
-        if self.scratch.exists():
-            shutil.rmtree(self.scratch, ignore_errors=True)
-        self.scratch.mkdir(parents=True, exist_ok=True)
+        self.scratch = Path(tempfile.mkdtemp(prefix="sb_abort_"))
 
         self.cfg = ConfigManager()
         self._orig_mode = self.cfg.get("output_mode")
@@ -983,7 +986,7 @@ class TestFeatureAbortExtraction(unittest.TestCase):
 
         self.assertTrue(mock_eng.extract_started.wait(timeout=5))
 
-        sandboxes_before = list(SANDBOX_ROOT.glob("test_running*"))
+        sandboxes_before = list(sandbox_mod.SANDBOX_ROOT.glob("test_running*"))
         self.assertTrue(len(sandboxes_before) > 0, "解压中途沙箱临时目录应当存在")
 
         aborted_ok = tq.abort_task(tid)
@@ -995,7 +998,7 @@ class TestFeatureAbortExtraction(unittest.TestCase):
         t_records = [r for r in status_records if r[0] == tid]
         self.assertTrue(any(st == "已中止" and "用户手动中止" in rm for _, st, rm in t_records))
 
-        sandboxes_after = [d for d in SANDBOX_ROOT.glob("test_running*") if d.is_dir()]
+        sandboxes_after = [d for d in sandbox_mod.SANDBOX_ROOT.glob("test_running*") if d.is_dir()]
         self.assertEqual(len(sandboxes_after), 0, "任务中止后沙箱临时目录必须被完全删除清理")
 
         delivered_output = self.scratch / "test_running"

@@ -1904,6 +1904,10 @@ def _find_bandizip_cli() -> str | None:
     for root in BANDIZIP_INSTALL_ROOTS:
         if not os.path.isdir(root):
             continue
+        direct_bz = os.path.join(root, "bz.exe")
+        if os.path.isfile(direct_bz):
+            logger.info(f"发现 Bandizip CLI（直达匹配）: {direct_bz}")
+            return direct_bz
         for dirpath, _dirnames, filenames in os.walk(root):
             if "bz.exe" in filenames:
                 bz_path = os.path.join(dirpath, "bz.exe")

@@ -1052,6 +1052,8 @@ def test_custom_wallpaper_portable_relative_path_and_override_engine_abort(
                 super().__init__(sys.executable)
 
             def extract(self, archive, dest, password=None, timeout=300, task_id=None, on_progress=None):
+                from core.exceptions import ExtractionAbortedError
+
                 proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
                 with self._lock:
                     self._active_processes[task_id] = proc
@@ -1062,6 +1064,8 @@ def test_custom_wallpaper_portable_relative_path_and_override_engine_abort(
                     with self._lock:
                         self._active_processes.pop(task_id, None)
                     killed_procs.append(proc.returncode)
+                if task_id and self.is_aborted(task_id):
+                    raise ExtractionAbortedError(task_id, "任务已被用户中止")
                 raise sb_mod.SandboxError("should abort")
 
         slow_eng = _SlowOverrideEngine()
@@ -1075,6 +1079,7 @@ def test_custom_wallpaper_portable_relative_path_and_override_engine_abort(
 
         tid = "ov_abort_1"
         win._on_task_registered(tid, str(dummy_zip))
+        win._on_task_status_changed(tid, dummy_zip.name, "排队中", "7-Zip", "")
         win._task_queue.submit_existing(
             tid,
             str(dummy_zip),
@@ -1084,7 +1089,8 @@ def test_custom_wallpaper_portable_relative_path_and_override_engine_abort(
         assert started_evt.wait(timeout=5.0)
         assert win._task_queue.abort_task(tid) is True
         assert _wait_until(
-            lambda: win._get_cell_text(win._task_rows[tid], TasksPage.COL_STATUS) == "已中止",
+            lambda: tid in win._task_rows
+            and win._get_cell_text(win._task_rows[tid], TasksPage.COL_STATUS) == "已中止",
             timeout_s=5.0,
         )
         assert len(killed_procs) == 1 and killed_procs[0] != 0
@@ -1092,3 +1098,151 @@ def test_custom_wallpaper_portable_relative_path_and_override_engine_abort(
         win.close()
         win.deleteLater()
         _pump_events(20)
+
+
+def test_pending_mode_missing_volume_still_records_history(isolated_v140_env):
+    """手动确认模式 (auto_confirm_extract=False) 下，入队预检拦截的缺失分卷仍须写入历史记录。"""
+    tmp_path, cfg, _pwd, _hist = isolated_v140_env
+    cfg.set("auto_confirm_extract", False)
+    cfg.set("min_file_size_mb", 0)
+    cfg.save()
+
+    part1 = tmp_path / "broken_manual.part1.rar"
+    part3 = tmp_path / "broken_manual.part3.rar"
+    part1.write_bytes(b"Rar!\x1a\x07\x01\x00")
+    part3.write_bytes(b"Rar!\x1a\x07\x01\x00")
+
+    win = MainWindow()
+    try:
+        win._on_drop_paths_ready([str(part1)])
+        _pump_events(30)
+        assert win._get_cell_text(0, TasksPage.COL_STATUS) == "失败(缺失分卷: part2)"
+        recs = win.history_manager.get_records()
+        assert len(recs) == 1
+        assert recs[0]["filename"] == "broken_manual.part1.rar"
+        assert recs[0]["status"] == "失败(缺失分卷: part2)"
+    finally:
+        win.close()
+        win.deleteLater()
+        _pump_events(20)
+
+
+def test_secondary_volume_cannot_retry_single_or_batch(
+    isolated_v140_env, monkeypatch: pytest.MonkeyPatch
+):
+    """非首卷分卷（已跳过）在单选与多选菜单中均禁止触发重新解压。"""
+    from PySide6.QtCore import QItemSelectionModel
+
+    tmp_path, cfg, _pwd, _hist = isolated_v140_env
+    cfg.set("min_file_size_mb", 0)
+    cfg.save()
+
+    p2 = tmp_path / "pack.part2.rar"
+    p3 = tmp_path / "pack.part3.rar"
+    p2.write_bytes(b"vol2")
+    p3.write_bytes(b"vol3")
+
+    win = MainWindow()
+    win.show()
+    _pump_events(20)
+    try:
+        win._enqueue_single_path(str(p2))
+        win._enqueue_single_path(str(p3))
+        _pump_events(20)
+
+        top_map, _ = _install_qmenu_interceptor(monkeypatch)
+        win._on_table_context_menu(QPoint(10, win._table.rowViewportPosition(0) + 5))
+        assert not top_map["重新解压"].isEnabled()
+        assert "纳入待解压" not in top_map
+
+        sel = win._table.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        sel.select(win._table.model().index(0, 0), flags)
+        sel.select(win._table.model().index(1, 0), flags)
+        win._on_table_context_menu(QPoint(10, win._table.rowViewportPosition(0) + 5))
+        assert not top_map["批量重新解压 (0)"].isEnabled()
+    finally:
+        win.close()
+        win.deleteLater()
+        _pump_events(20)
+
+
+def test_settings_dialog_theme_disconnect_and_reset_removes_wallpaper(
+    isolated_v140_env, monkeypatch: pytest.MonkeyPatch
+):
+    """SettingsDialog 关闭时释放 ThemeNotifier 连接，恢复默认设置同步清除磁盘自定义壁纸。"""
+    from ui.settings_dialog import SettingsDialog
+    from ui.theme.theme_manager import get_theme_notifier
+
+    tmp_path, cfg, _pwd, _hist = isolated_v140_env
+    wp_src = tmp_path / "wp_reset.png"
+    img = QImage(320, 240, QImage.Format.Format_RGB32)
+    img.fill(QColor("#336699"))
+    assert img.save(str(wp_src))
+
+    notifier = get_theme_notifier()
+    theme_calls: list[str] = []
+
+    dlg = SettingsDialog()
+    orig_on_theme = dlg.page._on_theme_changed
+    monkeypatch.setattr(
+        dlg.page,
+        "_on_theme_changed",
+        lambda mode: (theme_calls.append(mode), orig_on_theme(mode)),
+    )
+    assert dlg.page.apply_custom_wallpaper_file(wp_src) is True
+    cached_wp = tmp_path / "data" / "custom_wallpaper.png"
+    assert cached_wp.is_file()
+
+    # 恢复默认设置应清理磁盘壁纸文件
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *a, **kw: QMessageBox.StandardButton.Yes,
+    )
+    dlg.page._on_reset_defaults_clicked()
+    assert not cached_wp.exists()
+    assert cfg.get("custom_wallpaper_path") == ""
+
+    theme_calls.clear()
+    dlg.close()
+    dlg.deleteLater()
+    _pump_events(20)
+
+    # 关闭后切换主题不应再回调已关闭的 SettingsPage
+    set_theme("dark")
+    assert theme_calls == []
+
+
+def test_pipeline_aborted_sandbox_error_reports_aborted(isolated_v140_env):
+    """当任务已被标记中止时，管线捕获 SandboxError / ExtractionFailedError 必须归类为「已中止」。"""
+    from core.engine import BaseEngine
+    from core.pipeline import ExtractionPipeline
+    from core.sandbox import SandboxManager
+
+    tmp_path, cfg, pwd, _hist = isolated_v140_env
+    aborted_ids = {"t_race_abort"}
+
+    class _RaceAbortEngine(BaseEngine):
+        def __init__(self):
+            super().__init__(sys.executable)
+
+        def extract(self, archive, dest, password=None, timeout=300, task_id=None, on_progress=None):
+            raise sb_mod.SandboxError("transient failure after abort")
+
+    src_zip = tmp_path / "race_abort.zip"
+    with zipfile.ZipFile(src_zip, "w") as zf:
+        zf.writestr("a.txt", "1")
+
+    statuses: list[tuple[str, str]] = []
+    pipeline = ExtractionPipeline(
+        engine=_RaceAbortEngine(),
+        sandbox=SandboxManager(),
+        password_manager=pwd,
+        config=cfg,
+        on_status_changed=lambda tid, _fn, st, _eng, rm: statuses.append((st, rm)),
+        is_aborted=lambda tid: tid in aborted_ids,
+        engine_name="TestEngine",
+    )
+    assert pipeline.process("t_race_abort", str(src_zip)) is False
+    assert statuses[-1] == ("已中止", "用户手动中止")

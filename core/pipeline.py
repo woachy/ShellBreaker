@@ -532,14 +532,22 @@ class ExtractionPipeline:
             fail_reason = f"Zip Bomb 防御: 深度超过 {MAX_NEST_DEPTH} 层"
             logger.warning(f"[{task_id}] {fail_reason}")
         except ExtractionFailedError as e:
-            if "不支持 .lz4/.zst" in (e.stderr or ""):
+            if self._is_aborted(task_id):
+                fail_reason = "用户手动中止"
+                logger.info(f"[{task_id}] 任务已被中止: {e}")
+            elif "不支持 .lz4/.zst" in (e.stderr or ""):
                 fail_reason = e.stderr
+                logger.error(f"[{task_id}] {fail_reason}: {e}")
             else:
                 fail_reason = "文件损坏/格式错误"
-            logger.error(f"[{task_id}] {fail_reason}: {e}")
+                logger.error(f"[{task_id}] {fail_reason}: {e}")
         except SandboxError as e:
-            fail_reason = f"沙箱操作失败: {e}"
-            logger.error(f"[{task_id}] {fail_reason}")
+            if self._is_aborted(task_id):
+                fail_reason = "用户手动中止"
+                logger.info(f"[{task_id}] 任务已被中止: {e}")
+            else:
+                fail_reason = f"沙箱操作失败: {e}"
+                logger.error(f"[{task_id}] {fail_reason}")
         except Exception as e:
             fail_reason = f"未知错误: {e}"
             logger.exception(f"[{task_id}] {fail_reason}")
@@ -603,6 +611,11 @@ class ExtractionPipeline:
             return
         if result == "password_issue":
             raise PasswordRequiredError(str(src), "密码验证失败于原文件盲解阶段")
+
+        with self._counters_lock:
+            chain1_err = self._task_last_errors.get(task_id)
+        if chain1_err is not None and "不支持 .lz4/.zst" in (chain1_err.stderr or ""):
+            raise chain1_err
 
         # 链 ②：改名 .zip 再试（伪装来源非 .zip 或未知后缀均应尝试；仅沙箱内临时硬链接，不伤原文件）
         self._clean_dest_dir(dest)

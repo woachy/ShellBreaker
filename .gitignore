@@ -15,6 +15,7 @@ logs/
 
 # 本地数据（配置含个人路径；密码库为明文，勿上传）
 data/*.json
+data/custom_wallpaper.*
 !data/config.example.json
 
 # Python
