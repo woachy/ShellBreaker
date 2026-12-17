@@ -6,6 +6,7 @@ import fnmatch
 import inspect
 import os
 import shutil
+import stat
 import logging
 import threading
 from pathlib import Path
@@ -48,6 +49,25 @@ NESTED_ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".lz
 BLIND_EXTRACT_EXTS = {".zip", ".rar", ".7z", ".001", ".tar", ".gz", ".bz2", ".xz", ".lz4", ".zst"}
 FAST_PRECHECK_MIN_SIZE_BYTES = 50 * 1024 * 1024
 FAST_PRECHECK_MIN_PASSWORDS = 3
+
+
+def _source_stamp(path: Path) -> tuple[int, int, int, int]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.suffix.lower() in PROTECTED_ENDPOINT_EXTS:
+        raise ValueError(f"禁止删除非普通文件或受保护文件: {path}")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _source_snapshot(src: Path) -> dict[Path, tuple[int, int, int, int]]:
+    """在解析路径前排除链接。任一卷无法确认身份时保留整组。"""
+    try:
+        stamp = _source_stamp(src)
+        group = {p: _source_stamp(p) for p in get_part_group(src, strict=True)}
+        if group.get(src.resolve()) == stamp:
+            return group
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("源文件快照不可用，保留源文件: %s", exc)
+    return {}
 
 
 class ExtractionPipeline:
@@ -432,6 +452,8 @@ class ExtractionPipeline:
             if self._engine is None:
                 raise SandboxError("引擎未配置，请前往全局设置手动选择引擎路径")
             name = self._engine_name
+            delete_mode = self._delete_mode()
+            snapshot = _source_snapshot(Path(src_path)) if delete_mode != "keep" else {}
             self._notify_status(task_id, src_name, "正在提取", name, "")
 
             # Step 1: 沙箱（同盘隐藏沙箱动态路由；支持单任务输出路径覆写）
@@ -520,7 +542,8 @@ class ExtractionPipeline:
             sandbox_dir = None  # 已回收，防止后续清理
 
             # 自动删除源文件（三模式：keep / recycle_bin / permanent）
-            self.handle_delete_source(task_id, src_path, final_path)
+            if snapshot and not self._task_is_aborted(task_id):
+                self.handle_delete_source(task_id, src_path, final_path, snapshot=snapshot, initial_mode=delete_mode)
 
             success = True
             logger.info(f"[{task_id}] [交付成功] 文件已移动至: {final_path}")
@@ -1602,11 +1625,20 @@ class ExtractionPipeline:
 
     # ---------- 安全删除源文件与回收（三模式）----------
 
+    def _delete_mode(self) -> str:
+        mode = self._config.get("delete_source_mode")
+        if mode in ("keep", "recycle_bin", "permanent"):
+            return mode
+        return "recycle_bin" if self._config.get("delete_source_after_extract", False) else "keep"
+
     def handle_delete_source(
         self,
         task_id: str,
         src_path: str | Path,
         final_path: Optional[str | Path] = None,
+        *,
+        snapshot: Optional[dict[Path, tuple[int, int, int, int]]] = None,
+        initial_mode: Optional[str] = None,
     ):
         """
         解压成功后按配置的 delete_source_mode 处理源文件及关联同族分卷：
@@ -1616,47 +1648,22 @@ class ExtractionPipeline:
         若 delete_source_mode 未配置，向后兼容回退到 delete_source_after_extract。
         """
         try:
-            raw_mode = self._config.get("delete_source_mode")
-            if raw_mode in ("keep", "recycle_bin", "permanent"):
-                mode = raw_mode
-            else:
-                mode = (
-                    "recycle_bin"
-                    if bool(self._config.get("delete_source_after_extract", False))
-                    else "keep"
-                )
-
-            if mode == "keep":
+            mode = self._delete_mode()
+            if mode == "keep" or (initial_mode is not None and mode != initial_mode):
                 return
-
-            src = Path(src_path).resolve()
-            if not src.is_file():
-                logger.debug(f"[{task_id}] 源文件非普通文件或不存在，跳过删除: {src}")
-                return
-            if src.suffix.lower() in PROTECTED_ENDPOINT_EXTS:
-                logger.warning(f"[{task_id}] 源文件属于受保护终点类型，禁止删除: {src}")
+            current = _source_snapshot(Path(src_path))
+            if not current or (snapshot is not None and snapshot != current):
+                logger.warning(f"[{task_id}] 源文件或分卷已变化或无法核验，保留整组: {src_path}")
                 return
 
             final_p = Path(final_path).resolve() if final_path is not None else None
-            if final_p is not None:
-                try:
-                    src.relative_to(final_p)
-                    logger.warning(f"[{task_id}] 安全防护：源文件位于交付目标目录内，禁止删除: {src}")
+            if final_p is not None and any(p.resolve().is_relative_to(final_p) for p in current):
+                logger.warning(f"[{task_id}] 源文件位于交付目录内，保留整组: {src_path}")
+                return
+            for t, stamp in current.items():
+                if _source_stamp(t) != stamp:
+                    logger.warning(f"[{task_id}] 分卷已变化，停止清理: {t}")
                     return
-                except ValueError:
-                    pass
-
-            targets = get_part_group(src)
-            for t in targets:
-                if not t.is_file():
-                    continue
-                if final_p is not None:
-                    try:
-                        t.resolve().relative_to(final_p)
-                        logger.warning(f"[{task_id}] 安全防护：分卷文件位于交付目标目录内，禁止删除: {t}")
-                        continue
-                    except ValueError:
-                        pass
 
                 if mode == "recycle_bin":
                     ok = send_to_recycle_bin(t)

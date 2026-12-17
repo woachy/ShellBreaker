@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Optional, Sequence, Union
 
 from core.exceptions import SandboxError
+from core.volumes import VolumeIndex, parse_volume_name
 
 logger = logging.getLogger("ShellBreaker.Sandbox")
 
@@ -85,8 +86,8 @@ FOF_RECYCLE_SILENT = 0x0040 | 0x0010 | 0x0004 | 0x0400
 
 def send_to_recycle_bin(file_path: Path | str) -> bool:
     """将文件静默安全移至 Windows 回收站（要求双 Null 结尾宽字符缓冲区）。"""
-    p = Path(file_path).resolve()
-    if not p.is_file():
+    p = Path(file_path).absolute()
+    if p.is_symlink() or not p.is_file():
         return False
     buffer = f"{str(p)}\0\0"
     op = SHFILEOPSTRUCTW()
@@ -123,6 +124,8 @@ def _has_primary_numeric_volume(
     expected_name = f"{stem}.{'0' * (width - 1)}1"
     expected_lower = expected_name.lower()
 
+    if isinstance(siblings, VolumeIndex):
+        return expected_lower in siblings.names
     if siblings is not None:
         for entry in siblings:
             if not _safe_entry_is_file(entry):
@@ -203,78 +206,38 @@ def is_secondary_volume(
     return False
 
 
-def get_part_group(src_path: str | Path) -> list[Path]:
-    """
-    查找与给定分卷文件同组的所有分卷文件（支持 .partN.rar 任意补零、.7z.001 / .zip.001 / .rar.001 / .tar.001、
-    通用等宽纯数字分卷 .001 / .002（需同目录确有 00...1 首卷），以及经典分卷 .rar/.r00 / .zip/.z01）。
-    """
+def get_part_group(src_path: str | Path, *, strict: bool = False) -> list[Path]:
+    """按预检规则实时枚举同族文件。删源快照使用 strict 以免漏读误删。"""
     src = Path(src_path).resolve()
-    if not src.parent.exists():
+    parsed = parse_volume_name(src.name)
+    if parsed is None:
         return [src]
 
-    # 1. 匹配 .partN.rar 格式（兼容任意补零位数）
-    m_rar = re.match(r"^(.*)\.part\d+\.rar$", src.name, re.IGNORECASE)
-    if m_rar:
-        base = re.escape(m_rar.group(1))
-        pattern = re.compile(rf"^{base}\.part\d+\.rar$", re.IGNORECASE)
-        try:
-            parts = sorted([p for p in src.parent.iterdir() if p.is_file() and pattern.match(p.name)])
-            return parts if parts else [src]
-        except OSError:
-            return [src]
+    kind, base, digits = parsed
+    parts = []
+    has_primary = False
+    try:
+        with os.scandir(src.parent) as entries:
+            for entry in entries:
+                member = parse_volume_name(entry.name)
+                if member is None or member[:2] != (kind, base):
+                    continue
+                if kind == "numeric" and len(member[2]) != len(digits):
+                    continue
+                if not entry.is_file():
+                    continue
+                parts.append(Path(entry.path))
+                if kind == "numeric" and member[2] == "1".zfill(len(digits)):
+                    has_primary = True
+    except OSError:
+        if strict:
+            raise
+        return [src]
 
-    # 2. 匹配 .7z.001 / .zip.001 / .rar.001 / .tar.001 分卷
-    m_split = re.match(r"^(.*)\.(7z|zip|rar|tar)\.\d+$", src.name, re.IGNORECASE)
-    if m_split:
-        base = re.escape(m_split.group(1))
-        ext = re.escape(m_split.group(2))
-        pattern = re.compile(rf"^{base}\.{ext}\.\d+$", re.IGNORECASE)
-        try:
-            parts = sorted([p for p in src.parent.iterdir() if p.is_file() and pattern.match(p.name)])
-            return parts if parts else [src]
-        except OSError:
-            return [src]
-
-    # 3. 匹配通用纯数字分卷 .001, .002 等（严格等宽且同目录存在 00...1 首卷，绝不误伤 backup.1 / backup.2024）
-    m_gen = re.match(r"^(.*)\.(\d{3,})$", src.name, re.IGNORECASE)
-    if m_gen:
-        base_raw, digits = m_gen.group(1), m_gen.group(2)
-        width = len(digits)
-        if not _has_primary_numeric_volume(base_raw, width, parent=src.parent):
-            return [src]
-        base = re.escape(base_raw)
-        pattern = re.compile(rf"^{base}\.\d{{{width}}}$", re.IGNORECASE)
-        try:
-            parts = sorted([p for p in src.parent.iterdir() if p.is_file() and pattern.match(p.name)])
-            return parts if parts else [src]
-        except OSError:
-            return [src]
-
-    # 4. 匹配经典 RAR 分卷 (.rar, .r00, .r01...)
-    m_classic_rar = re.match(r"^(.*)\.(?:rar|r\d{2,})$", src.name, re.IGNORECASE)
-    if m_classic_rar:
-        base = re.escape(m_classic_rar.group(1))
-        pattern = re.compile(rf"^{base}\.(?:rar|r\d+)$", re.IGNORECASE)
-        try:
-            parts = sorted([p for p in src.parent.iterdir() if p.is_file() and pattern.match(p.name)])
-            if len(parts) > 1:
-                return parts
-        except OSError:
-            pass
-
-    # 5. 匹配经典 ZIP 分卷 (.zip, .z01, .z02...)
-    m_classic_zip = re.match(r"^(.*)\.(?:zip|z\d{2,})$", src.name, re.IGNORECASE)
-    if m_classic_zip:
-        base = re.escape(m_classic_zip.group(1))
-        pattern = re.compile(rf"^{base}\.(?:zip|z\d+)$", re.IGNORECASE)
-        try:
-            parts = sorted([p for p in src.parent.iterdir() if p.is_file() and pattern.match(p.name)])
-            if len(parts) > 1:
-                return parts
-        except OSError:
-            pass
-
-    return [src]
+    # 无等宽首卷的纯数字后缀作为独立文件，例如同目录的 .666 与 .777。
+    if kind == "numeric" and not has_primary:
+        return [src]
+    return sorted(parts) or [src]
 
 
 _EMBEDDED_CHUNK_SIZE = 1024 * 1024  # 1MB
@@ -724,146 +687,20 @@ def check_volume_completeness(
     返回 (is_complete, missing_labels)。
     """
     path = Path(file_path)
+    if isinstance(siblings, VolumeIndex):
+        return siblings.check(path.name)
     if not path.is_file():
         return True, []
 
     if siblings is not None:
-        sibling_files = [entry for entry in siblings if _safe_entry_is_file(entry)]
+        index = VolumeIndex(entry for entry in siblings if _safe_entry_is_file(entry))
     else:
-        parent = path.parent
         try:
-            with os.scandir(parent) as it:
-                sibling_files = [entry for entry in it if _safe_entry_is_file(entry)]
+            with os.scandir(path.parent) as it:
+                index = VolumeIndex(entry for entry in it if _safe_entry_is_file(entry))
         except OSError:
             return True, []
-
-    name = path.name
-
-    # 1. .partN.rar
-    m_part = re.match(r"^(.*)\.part(\d+)\.rar$", name, re.IGNORECASE)
-    if m_part:
-        base = re.escape(m_part.group(1))
-        pattern = re.compile(rf"^{base}\.part(\d+)\.rar$", re.IGNORECASE)
-        nums: set[int] = set()
-        digits_list: list[str] = []
-        for entry in sibling_files:
-            m = pattern.match(entry.name)
-            if m:
-                raw_digits = m.group(1)
-                nums.add(int(raw_digits))
-                digits_list.append(raw_digits)
-        if not nums or max(nums) <= 1:
-            return True, []
-        padded_widths = [len(d) for d in digits_list if len(d) > 1 and d.startswith("0")]
-        width = max(padded_widths) if padded_widths else 0
-        missing = [
-            f"part{k:0{width}d}" if width > 0 else f"part{k}"
-            for k in range(1, max(nums) + 1)
-            if k not in nums
-        ]
-        return (len(missing) == 0, missing)
-
-    # 2a. 显式复合分卷 .7z.001 / .zip.001 / .rar.001 / .tar.001
-    m_comp = re.match(r"^(.*)\.(7z|zip|rar|tar)\.(\d+)$", name, re.IGNORECASE)
-    if m_comp:
-        base = re.escape(m_comp.group(1))
-        ext = re.escape(m_comp.group(2))
-        pattern = re.compile(rf"^{base}\.{ext}\.(\d+)$", re.IGNORECASE)
-        nums = set()
-        digits_list = []
-        for entry in sibling_files:
-            m = pattern.match(entry.name)
-            if m:
-                raw_digits = m.group(1)
-                nums.add(int(raw_digits))
-                digits_list.append(raw_digits)
-        if not nums:
-            return True, []
-        padded_widths = [len(d) for d in digits_list if len(d) >= 2 and d.startswith("0")]
-        width = max(padded_widths) if padded_widths else len(m_comp.group(3))
-        missing = [
-            f"{k:0{width}d}"
-            for k in range(1, max(nums) + 1)
-            if k not in nums
-        ]
-        return (len(missing) == 0, missing)
-
-    # 2b. 通用纯数字后缀 .001 / .002（无等宽 .00...1 首卷时视为独立伪装包，不误报缺失 001..N-1）
-    m_split = re.match(r"^(.*)\.(\d{3,})$", name, re.IGNORECASE)
-    if m_split:
-        base_raw, raw_cur_digits = m_split.group(1), m_split.group(2)
-        width = len(raw_cur_digits)
-        base = re.escape(base_raw)
-        pattern = re.compile(rf"^{base}\.(\d{{{width}}})$", re.IGNORECASE)
-        nums = set()
-        for entry in sibling_files:
-            m = pattern.match(entry.name)
-            if m:
-                nums.add(int(m.group(1)))
-        if not nums or 1 not in nums:
-            return True, []
-        missing = [
-            f"{k:0{width}d}"
-            for k in range(1, max(nums) + 1)
-            if k not in nums
-        ]
-        return (len(missing) == 0, missing)
-
-    # 3. 经典 .rar + .r00, .r01, ...（支持 >= 100 卷的 .r100+，并校验主卷 .rar 存在性）
-    m_classic_rar = re.match(r"^(.*)\.(?:rar|r\d{2,})$", name, re.IGNORECASE)
-    if m_classic_rar:
-        base_raw = m_classic_rar.group(1)
-        base = re.escape(base_raw)
-        pattern = re.compile(rf"^{base}\.r(\d{{2,}})$", re.IGNORECASE)
-        main_name_lower = f"{base_raw}.rar".lower()
-        has_main = False
-        r_nums: set[int] = set()
-        for entry in sibling_files:
-            if entry.name.lower() == main_name_lower:
-                has_main = True
-            m = pattern.match(entry.name)
-            if m:
-                r_nums.add(int(m.group(1)))
-        if not r_nums:
-            return True, []
-        missing = []
-        if not has_main:
-            missing.append("rar")
-        missing.extend(
-            f"r{k:02d}"
-            for k in range(0, max(r_nums) + 1)
-            if k not in r_nums
-        )
-        return (len(missing) == 0, missing)
-
-    # 4. 经典 .zip + .z01, .z02, ...（支持 >= 100 卷的 .z100+，并校验主卷 .zip 存在性）
-    m_classic_zip = re.match(r"^(.*)\.(?:zip|z\d{2,})$", name, re.IGNORECASE)
-    if m_classic_zip:
-        base_raw = m_classic_zip.group(1)
-        base = re.escape(base_raw)
-        pattern = re.compile(rf"^{base}\.z(\d{{2,}})$", re.IGNORECASE)
-        main_name_lower = f"{base_raw}.zip".lower()
-        has_main = False
-        z_nums: set[int] = set()
-        for entry in sibling_files:
-            if entry.name.lower() == main_name_lower:
-                has_main = True
-            m = pattern.match(entry.name)
-            if m:
-                z_nums.add(int(m.group(1)))
-        if not z_nums:
-            return True, []
-        missing = []
-        if not has_main:
-            missing.append("zip")
-        missing.extend(
-            f"z{k:02d}"
-            for k in range(1, max(z_nums) + 1)
-            if k not in z_nums
-        )
-        return (len(missing) == 0, missing)
-
-    return True, []
+    return index.check(path.name)
 
 
 def ensure_unique_path(target: Path) -> Path:
@@ -1433,13 +1270,26 @@ class SandboxManager:
             )
         target_base = target_root / src.stem
 
-        final_target = ensure_unique_path(target_base)
-        final_target.mkdir(parents=True, exist_ok=True)
+        items = [
+            item for item in output_dir.iterdir()
+            if item.name not in SandboxManager._SYSTEM_FILES and item.name not in SYSTEM_METADATA_DIRS
+        ]
+        if not items:
+            raise SandboxError(f"沙箱内没有可交付的内容: {output_dir}")
 
-        count = 0
-        for item in list(output_dir.iterdir()):
-            if item.name in SandboxManager._SYSTEM_FILES or item.name in SYSTEM_METADATA_DIRS:
-                continue
+        # 独占创建才算取得目录，同名并发任务不得共用同一目录。
+        target_root.mkdir(parents=True, exist_ok=True)
+        final_target = ensure_unique_path(target_base)
+        counter = 0
+        while True:
+            try:
+                final_target.mkdir()
+                break
+            except FileExistsError:
+                counter += 1
+                final_target = target_root / f"{target_base.name}_{counter}"
+
+        for item in items:
             dest = ensure_unique_path(final_target / item.name)
             try:
                 os.replace(str(item), str(dest))
@@ -1448,9 +1298,8 @@ class SandboxManager:
                 logger.debug(f"os.replace 回退至 shutil.move ({item.name} → {dest}): {e}")
                 shutil.move(str(item), str(dest))
                 logger.debug(f"搬运: {item.name} → {dest}")
-            count += 1
 
-        logger.info(f"[交付成功] 文件已移动至: {final_target}（共 {count} 项）")
+        logger.info(f"[交付成功] 文件已移动至: {final_target}（共 {len(items)} 项）")
         return str(final_target.resolve())
 
     # ---------- 容器提权 ----------
