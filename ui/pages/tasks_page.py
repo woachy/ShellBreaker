@@ -49,6 +49,29 @@ from ui.widgets.status_bar import StatusBar
 from ui.widgets.status_pill import PrimaryTextDelegate, SecondaryTextDelegate, StatusPillDelegate
 
 HEADERS = ["文件名", "处理状态", "解压进度", "使用引擎", "详细备注"]
+DROP_HINT = "拖入文件或文件夹，自动识别伪装并逐层解压"
+RESULT_HINT = "双击成功任务定位解压结果，双击失败、跳过或中止的任务查看详情"
+MORE_WIDTH = 28
+
+
+class _FileNameDelegate(PrimaryTextDelegate):
+    @staticmethod
+    def elide_mode_for_text(text: str) -> Qt.TextElideMode:
+        # 保留文件扩展名和末尾的分卷编号。
+        return Qt.TextElideMode.ElideMiddle
+
+
+class _EngineDelegate(SecondaryTextDelegate):
+    def cell_text(self, index) -> str:
+        text = super().cell_text(index)
+        if text.startswith("未配置 - "):
+            return "未配置"
+        return text.removesuffix(" (bz.exe)").removesuffix(" (bc.exe)")
+
+
+class _RemarkDelegate(SecondaryTextDelegate):
+    # 始终预留行尾菜单的位置，避免悬停时路径末尾被覆盖或跳动。
+    RIGHT_PADDING = MORE_WIDTH + 12
 
 FILTER_ITEMS: list[tuple[str, str]] = [
     ("all", "全部"),
@@ -285,7 +308,7 @@ class TasksPage(QWidget):
         self.title_label.setObjectName("PageTitle")
         self.title_label.setFont(display_font(28))
         self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.subtitle_label = QLabel("拖入文件或文件夹，自动识别伪装并逐层解压", self.header_plate)
+        self.subtitle_label = QLabel(DROP_HINT, self.header_plate)
         self.subtitle_label.setObjectName("PageSubtitle")
         self.subtitle_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         header.addWidget(self.title_label)
@@ -403,7 +426,8 @@ class TasksPage(QWidget):
         # ---- 行尾轻量悬停拓展按钮（不新增第 6 列，保持 5 列结构） ----
         self.btn_row_more = QPushButton("⋯", self.table.viewport())
         self.btn_row_more.setObjectName("RowMoreButton")
-        self.btn_row_more.setFixedSize(28, 24)
+        self.btn_row_more.setFixedSize(MORE_WIDTH, 24)
+        self.btn_row_more.setAccessibleName("更多任务操作")
         self.btn_row_more.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_row_more.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_row_more.setToolTip("单任务操作（切换引擎 / 修改输出目录）")
@@ -420,18 +444,18 @@ class TasksPage(QWidget):
         header_view.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header_view.setSectionResizeMode(self.COL_FILENAME, QHeaderView.ResizeMode.Stretch)
         header_view.setSectionResizeMode(self.COL_STATUS, QHeaderView.ResizeMode.Fixed)
-        header_view.resizeSection(self.COL_STATUS, 156)
+        header_view.resizeSection(self.COL_STATUS, 132)
         header_view.setSectionResizeMode(self.COL_PROGRESS, QHeaderView.ResizeMode.Fixed)
         header_view.resizeSection(self.COL_PROGRESS, 214)
         header_view.setSectionResizeMode(self.COL_ENGINE, QHeaderView.ResizeMode.Fixed)
-        header_view.resizeSection(self.COL_ENGINE, 120)
+        header_view.resizeSection(self.COL_ENGINE, 92)
         header_view.setSectionResizeMode(self.COL_REMARK, QHeaderView.ResizeMode.Stretch)
 
-        self.table.setItemDelegateForColumn(self.COL_FILENAME, PrimaryTextDelegate(self.table))
+        self.table.setItemDelegateForColumn(self.COL_FILENAME, _FileNameDelegate(self.table))
         self.table.setItemDelegateForColumn(self.COL_STATUS, StatusPillDelegate(self.table))
         self.table.setItemDelegateForColumn(self.COL_PROGRESS, SecondaryTextDelegate(self.table))
-        self.table.setItemDelegateForColumn(self.COL_ENGINE, SecondaryTextDelegate(self.table))
-        self.table.setItemDelegateForColumn(self.COL_REMARK, SecondaryTextDelegate(self.table))
+        self.table.setItemDelegateForColumn(self.COL_ENGINE, _EngineDelegate(self.table))
+        self.table.setItemDelegateForColumn(self.COL_REMARK, _RemarkDelegate(self.table))
 
         card_lay.addWidget(self.table, 1)
         content_lay.addWidget(self.task_card, 1)
@@ -666,6 +690,7 @@ class TasksPage(QWidget):
         """按总行数与筛选可见行数显示/隐藏空状态（不影响表头）。"""
         self._resize_empty()
         total = self.table.rowCount()
+        self.subtitle_label.setText(RESULT_HINT if total else DROP_HINT)
         self.drop_card.set_compact(total > 0)
         if visible_count is None:
             visible_count = sum(1 for r in range(total) if not self.table.isRowHidden(r))

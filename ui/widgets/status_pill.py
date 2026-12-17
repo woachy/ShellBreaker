@@ -223,6 +223,10 @@ class RowTextDelegate(QStyledItemDelegate):
     """
 
     TEXT_PADDING = 12
+    RIGHT_PADDING = 8
+
+    def cell_text(self, index) -> str:
+        return str(index.data(Qt.ItemDataRole.DisplayRole) or "")
 
     def __init__(self, parent=None, color_key: str = "text2"):
         super().__init__(parent)
@@ -268,7 +272,7 @@ class RowTextDelegate(QStyledItemDelegate):
         elif hovered:
             painter.fillRect(rect, QColor(theme.row_hover))
 
-        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        text = self.cell_text(index)
         if text:
             painter.setFont(option.font)
             if selected or self._color_key == "text":
@@ -276,7 +280,7 @@ class RowTextDelegate(QStyledItemDelegate):
             else:
                 color = theme.text2
             painter.setPen(QColor(color))
-            text_rect = rect.adjusted(self.TEXT_PADDING, 0, -8, 0)
+            text_rect = rect.adjusted(self.TEXT_PADDING, 0, -self.RIGHT_PADDING, 0)
             metrics = painter.fontMetrics()
             elide_mode = self.elide_mode_for_text(text)
             elided = metrics.elidedText(text, elide_mode, max(0, text_rect.width()))

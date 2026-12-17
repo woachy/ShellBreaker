@@ -5,8 +5,8 @@ import os
 import weakref
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPaintEvent, QPainterPath, QPen
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPaintEvent, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -56,7 +57,7 @@ from ui.widgets.settings_group import SettingsGroup
 from ui.widgets.smooth_label import SmoothLabel
 from ui.widgets.toggle_switch import ToggleSwitch
 
-SAVED_TEXT = "✓ 所有更改已保存"
+SAVED_TEXT = "所有更改已保存"
 SAVING_TEXT = "正在保存…"
 INVALID_TEXT = "路径无效，尚未保存"
 RESET_TEXT = "已恢复默认设置"
@@ -386,6 +387,18 @@ class SettingsPage(QWidget):
             self._theme_cb = None
         super().closeEvent(event)
 
+    def _jump_to_group(self, group: SettingsGroup) -> None:
+        self.scroll.setFocus()
+        self.scroll.verticalScrollBar().setValue(group.y() - 8)
+
+    def _show_group_menu(self) -> None:
+        # 快捷键从页面下方触发时，标题按钮可能已滚出视口。
+        viewport = self.scroll.viewport()
+        anchor = self.btn_jump.mapTo(viewport, QPoint(0, self.btn_jump.height()))
+        if not viewport.rect().contains(anchor):
+            anchor = QPoint(PAGE_MARGIN, 8)
+        self.group_menu.popup(viewport.mapToGlobal(anchor))
+
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -427,6 +440,16 @@ class SettingsPage(QWidget):
         self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         title_row.addWidget(self.title_label, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
+
+        self.btn_jump = QPushButton("跳转到分组", self.header_plate)
+        self.btn_jump.setObjectName("Subtle")
+        self.btn_jump.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_jump.setFixedHeight(28)
+        self.btn_jump.setToolTip("跳转到设置分组 (Ctrl+G)")
+        self.btn_jump.clicked.connect(self._show_group_menu)
+        self.jump_shortcut = QShortcut("Ctrl+G", self)
+        self.jump_shortcut.activated.connect(self._show_group_menu)
+        title_row.addWidget(self.btn_jump, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.status_label = QLabel(SAVED_TEXT, self.header_plate)
         self.status_label.setObjectName("SavedStatus")
@@ -770,6 +793,11 @@ class SettingsPage(QWidget):
         col.addStretch(1)
 
         self.scroll.setWidget(holder)
+
+        self.group_menu = QMenu(self)
+        for group in holder.findChildren(SettingsGroup, options=Qt.FindChildOption.FindDirectChildrenOnly):
+            action = self.group_menu.addAction(group.title_label.text())
+            action.triggered.connect(lambda _checked=False, target=group: self._jump_to_group(target))
 
         # ---- 信号 ----
         self.combo_engine.currentIndexChanged.connect(self._on_engine_changed)
@@ -1281,7 +1309,7 @@ class SettingsPage(QWidget):
         self._sync_custom_wallpaper_ui()
         for card in self.theme_cards.values():
             card.update()
-        self._set_status("✓ 已应用自定义壁纸", "saved")
+        self._set_status("已应用自定义壁纸", "saved")
         self._reset_status_timer.start()
         self.settingsChanged.emit("custom_wallpaper_path")
         return True
@@ -1320,7 +1348,7 @@ class SettingsPage(QWidget):
         self._sync_custom_wallpaper_ui()
         for card in self.theme_cards.values():
             card.update()
-        self._set_status("✓ 已清除自定义壁纸", "saved")
+        self._set_status("已清除自定义壁纸", "saved")
         self._reset_status_timer.start()
         self.settingsChanged.emit("custom_wallpaper_path")
 
@@ -1365,7 +1393,7 @@ class SettingsPage(QWidget):
             set_theme("monet_wallpaper")
         for card in self.theme_cards.values():
             card.update()
-        self._set_status("✓ 已重新拾取壁纸配色", "saved")
+        self._set_status("已重新拾取壁纸配色", "saved")
         self._reset_status_timer.start()
 
     def _on_nested_limit_confirm_toggled(self, checked: bool):
