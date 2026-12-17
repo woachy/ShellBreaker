@@ -6,7 +6,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from core.engine import SevenZipEngine
+from core.engine import SevenZipEngine, create_engine, list_available_engines
 from core.exceptions import SandboxError
 from core.pipeline import ExtractionPipeline
 from core.sandbox import SandboxManager, get_part_group
@@ -86,3 +86,36 @@ def test_pipeline_cleanup_snapshot(tmp_path, mutation):
     assert src.exists() == (mutation != "none")
     if mutation == "add":
         assert (tmp_path / "archive.z01").exists()
+
+
+def test_real_engines_deliver_same_name(tmp_path):
+    """本机可用引擎同时解压同名 ZIP，核对每个任务各自的内容和源文件。"""
+    engines = list_available_engines({})
+    assert engines
+    barrier = Barrier(len(engines))
+    target = tmp_path / "results"
+
+    def extract(info):
+        kind, exe, name = info
+        source = tmp_path / kind.name / "同名.zip"
+        source.parent.mkdir()
+        with ZipFile(source, "w") as archive:
+            archive.writestr("payload.txt", kind.name)
+        events = []
+        pipeline = ExtractionPipeline(
+            engine=create_engine(exe, kind),
+            engine_name=name,
+            config={"delete_source_mode": "keep"},
+            on_status_changed=lambda *args: events.append(args),
+            output_dir_override=str(target),
+        )
+        barrier.wait(timeout=15)
+        assert pipeline.process(kind.name, str(source)), events
+        assert source.exists()
+        path = Path(events[-1][-1])
+        assert path.parent == target
+        assert (path / "payload.txt").read_text() == kind.name
+        return path
+
+    with ThreadPoolExecutor(max_workers=len(engines)) as pool:
+        assert len(set(pool.map(extract, engines))) == len(engines)

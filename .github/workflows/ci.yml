@@ -71,11 +71,14 @@ jobs:
 
       - name: Run test suite
         run: |
-          pytest -v
+          python -m pytest -q -o addopts=""
 
-      - name: Install PyInstaller
+      - name: Verify installed wheel outside source tree
+        shell: pwsh
         run: |
-          pip install pyinstaller
+          python -m pip install . --no-deps --target "$env:RUNNER_TEMP/sb-installed"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I scripts/check_install.py "$env:RUNNER_TEMP/sb-installed"
 
       - name: Build single-file executable
         run: |

@@ -34,12 +34,20 @@ test = [
 [project.scripts]
 shellbreaker = "main:main"
 
+[tool.setuptools]
+py-modules = ["main"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+assets = ["app_icon.ico", "app_icon.png", "bin/7z.exe", "bin/7z.dll", "bin/License.txt"]
+data = ["config.example.json"]
+
 [tool.setuptools.dynamic]
 version = { attr = "core.version.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["core*", "data*", "ui*"]
+include = ["core", "core.*", "data", "ui", "ui.*", "assets"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
