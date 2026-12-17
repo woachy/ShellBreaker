@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication, QStyleOptionViewItem, QTableWidgetIt
 from ui.pages.settings_page import SettingsPage
 from ui.pages.tasks_page import TasksPage
 from ui.theme.theme_manager import ensure_theme, get_current_theme, set_theme
-from ui.theme.tokens import VALID_THEME_IDS
+from ui.theme.tokens import PAGE_MARGIN, VALID_THEME_IDS
 
 
 def test_task_display_preserves_engine_details_and_filename_suffix():
@@ -85,6 +85,48 @@ def test_group_navigation_and_theme_geometry():
             app.processEvents()
             y = group.mapTo(page.scroll.viewport(), QPoint()).y()
             assert 0 <= y < page.scroll.viewport().height()
+            assert page.jump_panel.isVisible()
     finally:
         page.close()
         set_theme(previous.name)
+
+
+def test_repeat_group_jump_and_back_to_top():
+    app = QApplication.instance()
+    page = SettingsPage()
+    page.resize(740, 540)
+    page.show()
+    try:
+        app.processEvents()
+        bar = page.scroll.verticalScrollBar()
+        original_max = bar.maximum()
+        assert not page.jump_panel.isVisible()
+        for i in (-1, 2, 0, 5):
+            button = page.btn_jump if not page.jump_panel.isVisible() else page.btn_jump_again
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            app.processEvents()
+            menu = page.group_menu
+            assert menu.isVisible()
+            action = menu.actions()[i]
+            QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(action).center())
+            app.processEvents()
+            assert not menu.isVisible()
+            assert page.jump_panel.isVisible()
+            assert page.jump_panel.geometry().bottom() < page.scroll.viewport().y()
+            assert page.jump_panel.geometry().right() < page.width()
+        page.resize(1024, 660)
+        app.processEvents()
+        assert page.width() - page.jump_panel.geometry().right() - 1 == PAGE_MARGIN
+        QTest.mouseClick(page.btn_back_top, Qt.MouseButton.LeftButton)
+        app.processEvents()
+        assert bar.value() == 0 and not page.jump_panel.isVisible()
+        assert page.scroll.viewport().y() == 0
+        page.resize(740, 540)
+        app.processEvents()
+        assert bar.maximum() == original_max
+        bar.setValue(bar.maximum())
+        assert page.jump_panel.isVisible() and bar.value() == bar.maximum()
+        bar.setValue(0)
+        assert not page.jump_panel.isVisible()
+    finally:
+        page.close()

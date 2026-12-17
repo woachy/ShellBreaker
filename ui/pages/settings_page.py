@@ -34,7 +34,10 @@ import ui.theme.theme_manager as _theme_manager_mod
 import ui.theme.tokens as _tokens_mod
 from ui.theme.fonts import display_font, text_font
 from ui.theme.tokens import PAGE_MARGIN
-from ui.theme.icons import ICON_CHECK, ICON_DELETE, ICON_REFRESH, glyph_icon, glyph_pixmap
+from ui.theme.icons import (
+    ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_DELETE, ICON_REFRESH,
+    glyph_icon, glyph_pixmap,
+)
 import ui.theme.monet as _monet_mod
 from ui.theme.monet import (
     invalidate_wallpaper_cache,
@@ -345,6 +348,8 @@ class SettingsPage(QWidget):
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         self._sync_scroll_right_margin()
+        if hasattr(self, "jump_panel"):
+            self._position_jump_panel()
 
     def eventFilter(self, watched, event):  # noqa: N802
         sb = self.scroll.verticalScrollBar() if hasattr(self, "scroll") else None
@@ -389,15 +394,60 @@ class SettingsPage(QWidget):
 
     def _jump_to_group(self, group: SettingsGroup) -> None:
         self.scroll.setFocus()
-        self.scroll.verticalScrollBar().setValue(group.y() - 8)
+        bar = self.scroll.verticalScrollBar()
+        if bar.maximum() > 0:
+            self._set_jump_panel(True)
+            bar.setValue(group.y() - 8)
+
+    def _back_to_top(self) -> None:
+        self.scroll.setFocus()
+        self.scroll.verticalScrollBar().setValue(0)
 
     def _show_group_menu(self) -> None:
-        # 快捷键从页面下方触发时，标题按钮可能已滚出视口。
-        viewport = self.scroll.viewport()
-        anchor = self.btn_jump.mapTo(viewport, QPoint(0, self.btn_jump.height()))
-        if not viewport.rect().contains(anchor):
-            anchor = QPoint(PAGE_MARGIN, 8)
-        self.group_menu.popup(viewport.mapToGlobal(anchor))
+        button = self.btn_jump if self.jump_panel.isHidden() else self.btn_jump_again
+        self.group_menu.popup(button.mapToGlobal(QPoint(0, button.height() + 4)))
+
+    def _position_jump_panel(self) -> None:
+        self.jump_panel.adjustSize()
+        self.jump_panel.move(self.width() - PAGE_MARGIN - self.jump_panel.width(), 4)
+
+    def _set_jump_panel(self, visible: bool) -> None:
+        if visible == (not self.jump_panel.isHidden()):
+            return
+        self._position_jump_panel()
+        self.jump_panel.setVisible(visible)
+        # 给浮条留出独立的空间，滚动到任意位置都不会挡住右侧开关和输入框。
+        self.scroll.setViewportMargins(0, self.jump_panel.height() + 8 if visible else 0, 0, 0)
+
+    def _sync_jump_panel(self, value: int) -> None:
+        # 进入/离开固定区时补偿视口高度差，避免滚动内容跳动。
+        top = self.scroll.viewportMargins().top()
+        threshold = self.btn_jump.mapTo(self.column, QPoint()).y()
+        visible = value - top >= threshold
+        if visible == (not self.jump_panel.isHidden()):
+            return
+        self._set_jump_panel(visible)
+        self.scroll.verticalScrollBar().setValue(value - top + self.scroll.viewportMargins().top())
+
+    def _build_jump_panel(self) -> None:
+        self.jump_panel = QFrame(self)
+        self.jump_panel.setObjectName("Card")
+        self.jump_panel.hide()
+        layout = QHBoxLayout(self.jump_panel)
+        layout.setContentsMargins(4, 3, 4, 3)
+        layout.setSpacing(2)
+        self.btn_jump_again = SpacedPushButton("跳转到分组", self.jump_panel)
+        self.btn_jump_again.setToolTip("跳转到设置分组 (Ctrl+G)")
+        self.btn_jump_again.clicked.connect(self._show_group_menu)
+        self.btn_back_top = SpacedPushButton("回到顶部", self.jump_panel)
+        self.btn_back_top.clicked.connect(self._back_to_top)
+        for button in (self.btn_jump_again, self.btn_back_top):
+            button.setObjectName("Subtle")
+            button.setFixedHeight(28)
+            button.setIconSize(QSize(13, 13))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            layout.addWidget(button)
+        self.scroll.verticalScrollBar().valueChanged.connect(self._sync_jump_panel)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -798,6 +848,7 @@ class SettingsPage(QWidget):
         for group in holder.findChildren(SettingsGroup, options=Qt.FindChildOption.FindDirectChildrenOnly):
             action = self.group_menu.addAction(group.title_label.text())
             action.triggered.connect(lambda _checked=False, target=group: self._jump_to_group(target))
+        self._build_jump_panel()
 
         # ---- 信号 ----
         self.combo_engine.currentIndexChanged.connect(self._on_engine_changed)
@@ -833,6 +884,9 @@ class SettingsPage(QWidget):
 
     def _refresh_icons(self):
         theme = get_current_theme()
+        self.btn_jump_again.setIcon(glyph_icon(ICON_CHEVRON_DOWN, theme.accent, 13))
+        self.btn_back_top.setIcon(glyph_icon(ICON_CHEVRON_UP, theme.text2, 13))
+        self._position_jump_panel()
         self.btn_clean_cache.setIcon(glyph_icon(ICON_DELETE, theme.danger, 16))
         self.btn_reset_defaults.setIcon(glyph_icon(ICON_REFRESH, theme.text2, 16))
         self.btn_check_update.setIcon(glyph_icon(ICON_REFRESH, theme.text2, 16))
