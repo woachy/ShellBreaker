@@ -13,8 +13,8 @@ from typing import Any, Optional
 from PySide6.QtCore import QObject, Signal
 
 from core.exceptions import EngineNotFoundError
+from core.directory_scan import SCAN_TARGET_EXTS, ScanResult, discover_files
 from core.sandbox import (
-    SANDBOX_CONTAINER_NAME,
     SandboxManager,
     check_volume_completeness,
     is_primary_part,
@@ -38,14 +38,6 @@ from core.pipeline import (
 )
 
 logger = logging.getLogger("ShellBreaker.TaskQueue")
-
-# 递归扫描目标后缀：标准压缩包 + 常见伪装后缀（白名单）+ 分卷首卷
-SCAN_TARGET_EXTS = frozenset({
-    # 标准压缩包
-    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".lz4", ".zst", ".001",
-    # 伪装后缀
-    ".mp4", ".jpg", ".png", ".pdf",
-})
 
 _UNSET = object()
 
@@ -338,7 +330,6 @@ class TaskQueue(QObject):
             with self._lock:
                 self._pending_confirm_tasks[task_id] = {
                     "src_path": src_str,
-                    "siblings": list(siblings) if siblings is not None else None,
                 }
             remark = self._build_pending_remark(clean_output)
             logger.info(f"任务进入待开始队列 [id={task_id}]: {src_path}")
@@ -459,115 +450,34 @@ class TaskQueue(QObject):
         递归扫描文件夹，将符合条件的压缩包/伪装文件提交到解压队列。
         深度控制由 config.json 中的 max_scan_depth 决定。
         """
-        max_depth = int(self._config.get("max_scan_depth", 4))
-        logger.info(f"开始递归扫描文件夹（最大深度={max_depth}, defer_start={defer_start}）: {dir_path}")
-        count = self._scan_dir_recursive(
-            Path(dir_path), depth=0, max_depth=max_depth, defer_start=defer_start
+        for result in self.iter_directory(dir_path, threading.Event()):
+            self.accept_scan_result(result, defer_start=defer_start)
+
+    def iter_directory(self, dir_path: str, cancel: threading.Event):
+        """只读扫描。后台线程不改队列或发出任务信号。"""
+        yield from discover_files(
+            Path(dir_path), int(self._config.get("max_scan_depth", 4)),
+            cancel, self._is_file_too_small,
         )
-        logger.info(f"递归扫描完成，共发现 {count} 个目标文件")
 
-    def _scan_dir_recursive(
-        self,
-        directory: Path,
-        depth: int,
-        max_depth: int,
-        *,
-        defer_start: bool = False,
-    ) -> int:
-        if depth > max_depth:
-            logger.debug(f"深度 {depth} 超过上限 {max_depth}，跳过: {directory}")
-            return 0
-
-        if not directory.is_dir():
-            return 0
-
-        count = 0
-        try:
-            with os.scandir(directory) as it:
-                dir_entries = sorted(list(it), key=lambda e: e.name)
-        except (PermissionError, OSError):
-            logger.warning(f"无访问权限，跳过目录: {directory}")
-            return 0
-
-        file_entries: list[Path] = []
-        subdir_entries: list[Path] = []
-        for de in dir_entries:
-            if de.name == SANDBOX_CONTAINER_NAME:
-                continue
-            try:
-                if de.is_file():
-                    file_entries.append(Path(de.path))
-                elif de.is_dir(follow_symlinks=False):
-                    subdir_entries.append(Path(de.path))
-            except OSError:
-                continue
-
-        for entry in file_entries:
-            ext = entry.suffix.lower()
-            is_sec = _call_is_secondary_volume(entry, siblings=file_entries)
-            if ext in SCAN_TARGET_EXTS or is_sec:
-                src_str = str(entry.resolve())
-                # 分卷检查：若为非首卷分卷，直接跳过并展示状态
-                if is_sec:
-                    task_id = str(uuid.uuid4())[:8]
-                    with self._lock:
-                        self._task_filenames[task_id] = entry.name
-                        self._task_src_paths[task_id] = src_str
-                    self.task_registered.emit(task_id, src_str)
-                    self.task_status_changed.emit(task_id, entry.name, "已跳过(非首卷分卷)", self._engine_name, "由首卷统一解压")
-                    logger.info(f"[递归扫描] 非首卷分卷，跳过: {entry.name}")
-                    count += 1
-                    continue
-                # 大小预检查
-                if self._is_file_too_small(src_str):
-                    task_id = str(uuid.uuid4())[:8]
-                    with self._lock:
-                        self._task_filenames[task_id] = entry.name
-                        self._task_src_paths[task_id] = src_str
-                    self.task_registered.emit(task_id, src_str)
-                    self.task_status_changed.emit(task_id, entry.name, "已跳过(文件过小)", self._engine_name, "")
-                    logger.info(f"[递归扫描] 文件过小，跳过: {entry.name} ({os.path.getsize(src_str)} bytes)")
-                    count += 1
-                    continue
-                # 分卷连续性预检查（复用当前目录快照 siblings，O(N)）
-                is_complete, missing = _call_check_volume_completeness(entry, siblings=file_entries)
-                if not is_complete:
-                    task_id = str(uuid.uuid4())[:8]
-                    with self._lock:
-                        self._task_filenames[task_id] = entry.name
-                        self._task_src_paths[task_id] = src_str
-                    self.task_registered.emit(task_id, src_str)
-                    missing_str = ", ".join(missing)
-                    self.task_status_changed.emit(
-                        task_id,
-                        entry.name,
-                        f"失败(缺失分卷: {missing_str})",
-                        self._engine_name or "",
-                        f"检测到分卷不完整，缺少: {missing_str}",
-                    )
-                    logger.warning(f"[递归扫描] 分卷不完整，跳过入队: {entry.name} (缺少: {missing_str})")
-                    count += 1
-                    continue
-                task_id = str(uuid.uuid4())[:8]
-                with self._lock:
-                    self._task_filenames[task_id] = entry.name
-                    self._task_src_paths[task_id] = src_str
-                self.task_registered.emit(task_id, src_str)
-                # 通知 UI 插入新行（非延迟确认时立即置"排队中"；延迟确认由 submit_existing 发射"待开始"）
-                if not defer_start:
-                    self.task_status_changed.emit(task_id, entry.name, "排队中", self._engine_name, "")
-                self.submit_existing(
-                    task_id, src_str, siblings=file_entries, defer_start=defer_start
-                )
-                count += 1
-                logger.info(f"[递归扫描] 发现目标文件 (深度={depth}): {entry.name}")
-
-        for subdir in subdir_entries:
-            count += self._scan_dir_recursive(
-                subdir, depth + 1, max_depth, defer_start=defer_start
+    def accept_scan_result(self, result: ScanResult, *, defer_start: bool):
+        """按发现顺序注册、更新状态并提交，供同步 API 和 UI 分批消费共用。"""
+        task_id = str(uuid.uuid4())[:8]
+        src = str(result.path)
+        name = result.path.name
+        with self._lock:
+            self._task_filenames[task_id] = name
+            self._task_src_paths[task_id] = src
+        self.task_registered.emit(task_id, src)
+        if result.status:
+            self.task_status_changed.emit(
+                task_id, name, result.status, self._engine_name or "", result.remark
             )
-
-        return count
+            logger.info("扫描 %s: %s", result.status, src)
+            return
+        if not defer_start:
+            self.task_status_changed.emit(task_id, name, "排队中", self._engine_name, "")
+        self.submit_existing(task_id, src, siblings=result.index, defer_start=defer_start)
 
     @staticmethod
     def _is_file_too_small(file_path: str) -> bool:

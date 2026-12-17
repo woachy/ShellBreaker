@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import ctypes
-import html
 import logging
 import os
 import re
@@ -17,12 +16,12 @@ import threading
 import urllib.parse
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QColor,
     QDesktopServices,
     QDragEnterEvent,
     QDragLeaveEvent,
@@ -30,21 +29,13 @@ from PySide6.QtGui import (
     QDropEvent,
     QFont,
     QGuiApplication,
-    QImage,
-    QLinearGradient,
-    QPainter,
-    QPaintEvent,
-    QPixmap,
-    QRadialGradient,
     QResizeEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
-    QFrame,
     QHBoxLayout,
-    QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -63,6 +54,7 @@ from core.task_queue import TaskQueue
 from core.version import GITHUB_REPO, __version__
 from data.config_manager import ConfigManager
 from data.history_manager import HistoryManager
+from ui.directory_scanner import DirectoryScanner
 from ui.pages.history_page import HistoryPage
 from ui.pages.passwords_page import PasswordsPage
 from ui.pages.settings_page import SettingsPage
@@ -80,7 +72,6 @@ from ui.theme.icons import (
     app_icon,
     glyph_icon,
 )
-from ui.theme.monet import resolve_custom_wallpaper_path
 from ui.theme.theme_manager import (
     ThemeManager,
     ensure_theme,
@@ -93,6 +84,8 @@ from ui.widgets.content_dialog import ContentDialog, PasswordInputDialog
 from ui.widgets.drop_card import DropCard
 from ui.widgets.extraction_progress_bar import ExtractionProgressWidget
 from ui.widgets.navigation import NavigationView
+from ui.widgets.nested_limit_dialog import NestedLimitConfirmDialog
+from ui.widgets.shell import Shell
 from ui.widgets.path_picker import PathPicker
 from ui.widgets.smooth_label import SmoothLabel
 from ui.widgets.title_bar import TitleBar
@@ -192,301 +185,6 @@ class DropZone(DropCard):
     clean_path_from_url = staticmethod(clean_path_from_url)
 
 
-class NestedLimitConfirmDialog(ContentDialog):
-    """V2 Fluent 三态嵌套解压确认弹窗：继续解压 / 停止并保留当前产物 / 彻底取消任务。"""
-
-    def __init__(self, filename: str, total_extract_count: int, parent: QWidget | None = None):
-        safe_name = html.escape(str(filename or "未知文件"))
-        count = int(total_extract_count)
-        message = (
-            f"文件 <b>{safe_name}</b> 已累计完成 <b>{count}</b> 次有效解压，"
-            f"且下一层仍存在待解压压缩包。<br>"
-            f"选择「继续解压」将重置本轮计数并继续向下拆解；"
-            f"选择「停止并保留当前产物」将交付目前已解出的内容。"
-        )
-        super().__init__(
-            title="检测到连续多层嵌套解压",
-            message="",
-            width=520,
-            parent=parent,
-            confirm_text="继续解压",
-            cancel_text="停止并保留当前产物",
-        )
-        # Esc 或关闭窗口安全默认保留当前已解产物，避免误丢数据
-        self._choice: str = "stop_keep"
-
-        self.message_label.setTextFormat(Qt.TextFormat.RichText)
-        self.message_label.setText(message)
-        self.message_label.setVisible(True)
-
-        # 醒目摘要提示条
-        info_bar = QFrame(self.card)
-        info_bar.setObjectName("InfoBar")
-        info_bar.setProperty("severity", "warning")
-        info_lay = QHBoxLayout(info_bar)
-        info_lay.setContentsMargins(12, 8, 12, 8)
-        info_lay.setSpacing(8)
-        summary_lbl = QLabel(
-            f"当前任务：{filename or '未知文件'}（已完成 {count} 次解压）",
-            info_bar,
-        )
-        summary_lbl.setWordWrap(True)
-        info_lay.addWidget(summary_lbl, 1)
-        self.body_layout.addWidget(info_bar)
-
-        # 三态按钮：左侧危险动作「彻底取消任务」，右侧「停止并保留当前产物」与主按钮「继续解压」
-        self.btn_continue = self.btn_confirm
-        self.btn_stop_keep = self.btn_cancel
-
-        self.btn_cancel_task = QPushButton("彻底取消任务", self.card)
-        self.btn_cancel_task.setObjectName("DangerSubtle")
-        self.btn_cancel_task.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        card_layout = self.card.layout()
-        if card_layout is not None and card_layout.count() > 0:
-            btn_row_item = card_layout.itemAt(card_layout.count() - 1)
-            btn_row = btn_row_item.layout() if btn_row_item is not None else None
-            if btn_row is not None:
-                btn_row.insertWidget(0, self.btn_cancel_task)
-
-        self.btn_continue.clicked.disconnect()
-        self.btn_stop_keep.clicked.disconnect()
-        self.btn_continue.clicked.connect(self._on_continue)
-        self.btn_stop_keep.clicked.connect(self._on_stop_keep)
-        self.btn_cancel_task.clicked.connect(self._on_cancel_task)
-
-    @property
-    def choice(self) -> str:
-        return self._choice
-
-    def get_choice(self) -> str:
-        return self._choice
-
-    def _on_continue(self):
-        self._choice = "continue"
-        self.accept()
-
-    def _on_stop_keep(self):
-        self._choice = "stop_keep"
-        self.reject()
-
-    def _on_cancel_task(self):
-        self._choice = "cancel"
-        self.reject()
-
-
-class Shell(QFrame):
-    """窗口外壳：离屏 QPixmap 缓存三段底色渐变 / 自定义壁纸 Cover + 莫奈双光晕漫射画布。"""
-
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self._bg_cache: QPixmap | None = None
-        self._bg_cache_key: tuple | None = None
-        self._wp_src_cache_key: tuple[str, int] | None = None
-        self._wp_src_image: QImage | None = None
-
-    def invalidate_background(self) -> None:
-        self._bg_cache = None
-        self._bg_cache_key = None
-        self._wp_src_cache_key = None
-        self._wp_src_image = None
-        self.update()
-
-    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
-        self._bg_cache = None
-        self._bg_cache_key = None
-        super().resizeEvent(event)
-
-    def _load_custom_wallpaper_image(self, wp_path: Path, mtime_ns: int) -> QImage | None:
-        key = (str(wp_path), mtime_ns)
-        if (
-            self._wp_src_cache_key == key
-            and self._wp_src_image is not None
-            and not self._wp_src_image.isNull()
-        ):
-            return self._wp_src_image
-        img = QImage(str(wp_path))
-        if img.isNull():
-            return None
-        self._wp_src_cache_key = key
-        self._wp_src_image = img
-        return img
-
-    @staticmethod
-    def _draw_monet_blooms(
-        p: QPainter,
-        w: int,
-        h: int,
-        full_rect: QRectF,
-        bloom_primary: str,
-        bloom_secondary: str,
-        alpha_scale: float = 1.0,
-    ) -> None:
-        c1 = QColor(bloom_primary)
-        if c1.isValid() and c1.alpha() > 0:
-            c1.setAlpha(max(0, min(255, int(round(c1.alpha() * alpha_scale)))))
-            radius1 = max(w, h) * 0.62
-            rg1 = QRadialGradient(QPointF(w * 0.16, h * 0.12), radius1)
-            c1_mid = QColor(c1)
-            c1_mid.setAlpha(int(round(c1.alpha() * 0.45)))
-            c1_end = QColor(c1)
-            c1_end.setAlpha(0)
-            rg1.setColorAt(0.0, c1)
-            rg1.setColorAt(0.5, c1_mid)
-            rg1.setColorAt(1.0, c1_end)
-            p.fillRect(full_rect, rg1)
-
-        c2 = QColor(bloom_secondary)
-        if c2.isValid() and c2.alpha() > 0:
-            c2.setAlpha(max(0, min(255, int(round(c2.alpha() * alpha_scale)))))
-            radius2 = max(w, h) * 0.58
-            rg2 = QRadialGradient(QPointF(w * 0.86, h * 0.88), radius2)
-            c2_mid = QColor(c2)
-            c2_mid.setAlpha(int(round(c2.alpha() * 0.42)))
-            c2_end = QColor(c2)
-            c2_end.setAlpha(0)
-            rg2.setColorAt(0.0, c2)
-            rg2.setColorAt(0.5, c2_mid)
-            rg2.setColorAt(1.0, c2_end)
-            p.fillRect(full_rect, rg2)
-
-    def _ensure_bg_cache(self) -> QPixmap | None:
-        w = self.width()
-        h = self.height()
-        if w <= 0 or h <= 0:
-            return None
-
-        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
-        theme = get_current_theme()
-        mode = ThemeManager.current_mode()
-        bloom_primary = str(getattr(theme, "bloom_primary", "#00000000") or "#00000000")
-        bloom_secondary = str(getattr(theme, "bloom_secondary", "#00000000") or "#00000000")
-
-        wp_path: Path | None = None
-        wp_mtime_ns = 0
-        mask_opacity = 72
-        if mode == "monet_custom_wallpaper":
-            wp_path = resolve_custom_wallpaper_path()
-            if wp_path is not None:
-                try:
-                    wp_mtime_ns = wp_path.stat().st_mtime_ns
-                except OSError:
-                    wp_path = None
-            raw_mask = ConfigManager().get("custom_wallpaper_mask_opacity", 72)
-            try:
-                mask_opacity = max(30, min(92, int(72 if raw_mask is None else raw_mask)))
-            except (TypeError, ValueError):
-                mask_opacity = 72
-
-        if wp_path is not None:
-            key = (
-                w,
-                h,
-                round(dpr, 2),
-                mode,
-                str(wp_path),
-                wp_mtime_ns,
-                mask_opacity,
-                theme.window,
-                bloom_primary,
-                bloom_secondary,
-            )
-        else:
-            key = (
-                w,
-                h,
-                round(dpr, 2),
-                theme.window_top,
-                theme.window,
-                theme.window_bottom,
-                bloom_primary,
-                bloom_secondary,
-            )
-        if self._bg_cache is not None and self._bg_cache_key == key:
-            return self._bg_cache
-
-        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
-        pm.setDevicePixelRatio(dpr)
-        pm.fill(Qt.GlobalColor.transparent)
-
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        full_rect = QRectF(0.0, 0.0, float(w), float(h))
-
-        drawn_custom_wp = False
-        if wp_path is not None:
-            src_img = self._load_custom_wallpaper_image(wp_path, wp_mtime_ns)
-            if src_img is not None and not src_img.isNull() and src_img.width() > 0 and src_img.height() > 0:
-                img_w = float(src_img.width())
-                img_h = float(src_img.height())
-                scale = max(float(w) / img_w, float(h) / img_h)
-                draw_w = img_w * scale
-                draw_h = img_h * scale
-                draw_x = (float(w) - draw_w) * 0.5
-                draw_y = (float(h) - draw_h) * 0.5
-                p.fillRect(full_rect, QColor(theme.window))
-                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-                p.drawImage(QRectF(draw_x, draw_y, draw_w, draw_h), src_img)
-
-                mask_color = QColor(theme.window)
-                mask_color.setAlpha(max(0, min(255, int(round(mask_opacity / 100.0 * 255)))))
-                p.fillRect(full_rect, mask_color)
-                self._draw_monet_blooms(p, w, h, full_rect, bloom_primary, bloom_secondary, alpha_scale=0.35)
-
-                # 顶部页头带 (0 ~ 115px) 与底部状态栏带 (底部 48px) 柔和线性渐变托底柔化层
-                top_h = min(float(h), 115.0)
-                if top_h > 0.0:
-                    c_top = QColor(theme.window)
-                    c_top.setAlpha(0xB8)
-                    c_mid = QColor(theme.window)
-                    c_mid.setAlpha(0x78)
-                    c_end = QColor(theme.window)
-                    c_end.setAlpha(0x00)
-                    top_grad = QLinearGradient(0.0, 0.0, 0.0, top_h)
-                    top_grad.setColorAt(0.0, c_top)
-                    top_grad.setColorAt(0.55, c_mid)
-                    top_grad.setColorAt(1.0, c_end)
-                    p.fillRect(QRectF(0.0, 0.0, float(w), top_h), top_grad)
-
-                bot_h = min(float(h), 48.0)
-                if bot_h > 0.0:
-                    y0 = float(h) - bot_h
-                    c_bot0 = QColor(theme.window)
-                    c_bot0.setAlpha(0x00)
-                    c_bot1 = QColor(theme.window)
-                    c_bot1.setAlpha(0xB8)
-                    bot_grad = QLinearGradient(0.0, y0, 0.0, float(h))
-                    bot_grad.setColorAt(0.0, c_bot0)
-                    bot_grad.setColorAt(1.0, c_bot1)
-                    p.fillRect(QRectF(0.0, y0, float(w), bot_h), bot_grad)
-
-                drawn_custom_wp = True
-
-        if not drawn_custom_wp:
-            # 1) 三段柔和纵向线性底色渐变
-            grad = QLinearGradient(0.0, 0.0, 0.0, float(h))
-            grad.setColorAt(0.0, QColor(theme.window_top))
-            grad.setColorAt(0.55, QColor(theme.window))
-            grad.setColorAt(1.0, QColor(theme.window_bottom))
-            p.fillRect(full_rect, grad)
-
-            # 2) 左上印象派主光晕 & 右下冷暖伴色漫射光晕
-            self._draw_monet_blooms(p, w, h, full_rect, bloom_primary, bloom_secondary, alpha_scale=1.0)
-
-        p.end()
-        self._bg_cache = pm
-        self._bg_cache_key = key
-        return pm
-
-    def paintEvent(self, event: QPaintEvent):  # noqa: N802
-        pm = self._ensure_bg_cache()
-        if pm is None:
-            return
-        p = QPainter(self)
-        p.drawPixmap(0, 0, pm)
-        p.end()
-
-
 class MainWindow(QMainWindow):
     """便捷解压 主窗口。"""
 
@@ -535,6 +233,10 @@ class MainWindow(QMainWindow):
         self.history_manager = HistoryManager()
         self._history_recorded_tasks: set[str] = set()
         self._task_queue = TaskQueue()
+        self._batch_depth = 0
+        self._scanner = DirectoryScanner(self, self._task_queue)
+        self._scanner.progress.connect(self._on_scan_progress)
+        self._scanner.finished.connect(self._on_scan_finished)
         self._sandbox_mgr = SandboxManager()
 
         # ---- 信号绑定 ----
@@ -743,6 +445,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._is_closing = True
+        self._scanner.cancel()
         try:
             get_theme_notifier().theme_changed.disconnect(self._on_theme_changed)
         except (RuntimeError, TypeError):
@@ -1175,6 +878,8 @@ class MainWindow(QMainWindow):
         ]
         logger.info(f"主窗口全局拖拽接收到 {len(clean_paths)} 个路径: {clean_paths}")
         self._on_drop_paths_ready(clean_paths)
+        if self._scanner.active:
+            return
         if len(clean_paths) == 1:
             self.tasks_page.drop_card.set_received_hint(f"已接收: {clean_paths[0]}")
         else:
@@ -1360,6 +1065,8 @@ class MainWindow(QMainWindow):
             if self._enqueue_single_path(path, silent=True, force_auto_start=True):
                 accepted += 1
 
+        if self._scanner.active:
+            return accepted
         if accepted == 1:
             self.tasks_page.drop_card.set_received_hint(f"已接收: {valid_paths[0]}")
         elif accepted > 1:
@@ -1372,10 +1079,21 @@ class MainWindow(QMainWindow):
         """将文件夹转交递归扫描器。"""
         defer = False if force_auto_start else (not bool(self._config.get("auto_confirm_extract", True)))
         logger.info(f"启动文件夹递归扫描 (defer_start={defer}): {dir_path}")
-        self.tasks_page.drop_card.set_received_hint(f"🔍 正在扫描文件夹: {dir_path}")
-        self._task_queue.scan_directory(dir_path, defer_start=defer)
-        self.tasks_page.drop_card.reset_hint()
+        self._scanner.enqueue(dir_path, defer)
+
+    def _on_scan_progress(self, message: str):
+        self.tasks_page.drop_card.set_received_hint(message)
         self._update_statistics()
+
+    def _on_scan_finished(self, error: str):
+        if self._is_closing:
+            return
+        if error:
+            self.tasks_page.drop_card.set_received_hint(error)
+        else:
+            self.tasks_page.drop_card.reset_hint()
+        self._update_statistics()
+        self._maybe_trigger_deferred_update()
 
     # ---------- 任务表核心逻辑 ----------
 
@@ -1706,10 +1424,12 @@ class MainWindow(QMainWindow):
 
     def _on_confirm_start_clicked(self) -> None:
         """点击主页右上角「确认开始」主按钮，批量启动全部待开始任务。"""
-        if hasattr(self._task_queue, "confirm_pending_tasks"):
-            started = self._task_queue.confirm_pending_tasks()
-            logger.info(f"用户点击「确认开始」，已启动 {started} 个待开始任务")
-        self._update_statistics()
+        if self._scanner.active:
+            return
+        with self._batch_tasks():
+            if hasattr(self._task_queue, "confirm_pending_tasks"):
+                started = self._task_queue.confirm_pending_tasks()
+                logger.info(f"用户点击「确认开始」，已启动 {started} 个待开始任务")
 
     def _on_row_more_requested(self, row: int, global_pos: QPoint) -> None:
         """点击行尾 ⋯ 悬停按钮，弹出单行任务菜单。"""
@@ -2259,9 +1979,11 @@ class MainWindow(QMainWindow):
     def _on_abort_all_clicked(self) -> None:
         """一键中止全部正在进行与排队中的任务。"""
         logger.info("UI 触发全部中止")
-        self._dismiss_modal_for_task(None)
-        if hasattr(self._task_queue, "abort_all"):
-            self._task_queue.abort_all()
+        with self._batch_tasks():
+            self._scanner.cancel()
+            self._dismiss_modal_for_task(None)
+            if hasattr(self._task_queue, "abort_all"):
+                self._task_queue.abort_all()
 
     def _remove_task_row(self, row: int, task_id: str):
         """从表格中移除单行任务；若为待开始同步清理待开始队列，若运行中则防御性先中止任务。"""
@@ -2301,8 +2023,19 @@ class MainWindow(QMainWindow):
 
     # ---------- 底部状态统计栏 ----------
 
+    @contextmanager
+    def _batch_tasks(self):
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            self._update_statistics()
+
     def _update_statistics(self):
         """刷新底部状态统计栏数据、右上角确认开始按钮与任务空态。"""
+        if self._scanner.in_batch or self._batch_depth or self._is_closing:
+            return
         total = self._table.rowCount()
         success = 0
         failed = 0
@@ -2331,8 +2064,12 @@ class MainWindow(QMainWindow):
         self._lbl_stats.setText(f"共 {total} 个任务")
         self.tasks_page.status_bar.set_counts(total, success, failed, in_progress, skipped)
         self.tasks_page.update_confirm_start_state(pending_count, auto_confirm)
+        confirm = self.tasks_page.btn_confirm_start
+        if self._scanner.active:
+            confirm.setEnabled(False)
+        confirm.setToolTip("扫描完成后可统一开始" if self._scanner.active else "开始解压全部「待开始」任务")
         self.tasks_page.btn_retry_failed.setEnabled(failed > 0)
-        self.tasks_page.btn_abort_all.setEnabled(in_progress > 0)
+        self.tasks_page.btn_abort_all.setEnabled(self._scanner.active or in_progress > 0)
         self.tasks_page.drop_card.set_compact(total > 0)
         self.tasks_page.apply_status_filter()
 
@@ -2776,7 +2513,7 @@ class MainWindow(QMainWindow):
             if (watch_svc is not None and hasattr(watch_svc, "has_pending_files"))
             else False
         )
-        return has_tasks or has_pending_watch
+        return self._scanner.active or has_tasks or has_pending_watch
 
     def _maybe_trigger_deferred_update(self) -> None:
         """当延迟更新已登记且全部任务与监听缓冲归零时，提示一键重启更新。"""
@@ -2871,6 +2608,7 @@ class MainWindow(QMainWindow):
                 return False
             if clicked == btn_abort:
                 logger.info("用户确认中止全部任务并立即应用更新")
+                self._scanner.cancel()
                 self._dismiss_modal_for_task(None)
                 if hasattr(self._task_queue, "abort_all"):
                     self._task_queue.abort_all()

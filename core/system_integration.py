@@ -16,6 +16,7 @@ from typing import Optional
 from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
+from core.volumes import VolumeIndex
 from core.sandbox import (
     KNOWN_ARCHIVE_EXTS,
     POTENTIAL_DISGUISE_EXTS,
@@ -347,8 +348,8 @@ class WatchFolderService(QObject):
         try:
             for entry in target.iterdir():
                 try:
-                    if entry.is_file():
-                        resolved = entry.resolve()
+                    if not entry.is_symlink() and entry.is_file():
+                        resolved = entry.absolute()
                         st = resolved.stat()
                         self._known_files[resolved] = (st.st_size, st.st_mtime_ns)
                 except OSError:
@@ -450,15 +451,16 @@ class WatchFolderService(QObject):
         temp_entries: list[Path] = []
         for entry in raw_entries:
             try:
-                if not entry.is_file():
+                if entry.is_symlink() or not entry.is_file():
                     continue
-                resolved = entry.resolve()
+                resolved = entry.absolute()
             except OSError:
                 continue
             dir_files.append(resolved)
             if _is_temp_download_file(resolved):
                 temp_entries.append(resolved)
 
+        dir_files = VolumeIndex(dir_files)
         current_file_set = set(dir_files)
         for stale in [p for p in self._known_files if p not in current_file_set]:
             self._known_files.pop(stale, None)
