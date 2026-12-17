@@ -598,7 +598,8 @@ class TestCheckForUpdatesHTTP(unittest.TestCase):
 
 class TestDownloadAndVerify(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="sb_p1_dl_"))
+        # Windows CI 的 TEMP 可能含 RUNNER~1，和更新器一样使用规范化路径。
+        self.tmp = Path(tempfile.mkdtemp(prefix="sb_p1_dl_")).resolve()
         self.target_exe = self.tmp / "ShellBreaker.exe"
         self.target_exe.write_bytes(b"MZ" + b"\x00" * 100)
         # 256 KB 合法 MZ 前缀载荷
@@ -816,7 +817,7 @@ class TestDownloadAndVerify(unittest.TestCase):
 
 class TestSelfUpdateReplaceAndCLI(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="sb_p1_rep_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="sb_p1_rep_")).resolve()
 
     def tearDown(self):
         robust_rmtree(self.tmp)
