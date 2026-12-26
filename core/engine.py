@@ -24,6 +24,7 @@ from core.exceptions import (
     PasswordRequiredError,
     WrongPasswordError,
     ExtractionFailedError,
+    OutputWriteError,
     ExtractionAbortedError,
 )
 
@@ -769,7 +770,7 @@ class BaseEngine:
         early_abort_repeat_token: Optional[str] = None,
         early_abort_repeat_threshold: int = 8,
     ) -> subprocess.CompletedProcess:
-        logger.debug(f"执行命令: {cmd}")
+        logger.debug("执行命令: %s", ["-p***" if str(a).lower().startswith("-p") else a for a in cmd])
         if task_id:
             with self._lock:
                 if task_id in self._aborted_task_ids:
@@ -970,7 +971,7 @@ class BaseEngine:
             if stdout:
                 logger.debug(f"引擎 stdout (前200): {stdout[:200]}")
             if stderr:
-                logger.debug(f"引擎 stderr (前200): {stderr[:200]}")
+                logger.debug("引擎 stderr (前 2048 字符): %s", stderr[:2048])
 
             if task_id and self.is_aborted(task_id):
                 raise ExtractionAbortedError(task_id, "任务已被用户中止")
@@ -1800,6 +1801,7 @@ class WinRAREngine(BaseEngine):
         timeout: int = 300,
         task_id: Optional[str] = None,
         on_progress: Optional[Callable[[int], None]] = None,
+        *, strict_output: bool = False,
     ) -> Path:
         archive_path = Path(archive).resolve()
         dest_path = Path(dest).resolve()
@@ -1820,12 +1822,15 @@ class WinRAREngine(BaseEngine):
             and (self._is_rar_archive(archive_path) or Path(self.exe_path).name.lower() == "unrar.exe")
         )
 
+        # 带空格的位置参数会被加引号，末尾反斜杠被转义为两个。
+        # UnRAR 7.13 在长路径下保留重复分隔符，创建文件失败 (exit=9)。
+        use_op = use_unrar and " " in dest_str and dest_path != dest_path.parent
         if use_unrar:
             # UnRAR.exe 不支持 -ibck，且不带 -inul 以输出实时百分比（CREATE_NO_WINDOW 已隐藏窗口）
             cmd = [
                 str(unrar_path), "x", "-y", pwd_flag,
-                archive_str, dest_str + os.sep,
             ]
+            cmd.extend([f"-op{dest_str}", archive_str] if use_op else [archive_str, dest_str + os.sep])
         else:
             cmd = [
                 self.exe_path, "x", "-ibck", "-inul", "-y", pwd_flag,
@@ -1842,6 +1847,13 @@ class WinRAREngine(BaseEngine):
             archive_size=archive_size,
         )
 
+        if use_op and result.returncode == 7:  # 旧版不支持 -op，沿用原位置参数
+            result = self._run_command(
+                cmd[:4] + [archive_str, dest_str + os.sep], timeout, task_id=task_id,
+                on_progress=on_progress, monitor_dest=dest_path, archive_size=archive_size,
+            )
+        if strict_output and result.returncode == 1:
+            raise ExtractionFailedError(archive_str, 1, result.stderr or result.stdout)
         if result.returncode != 0:
             self._classify_exit_code(result, archive_str, pw_provided, password or "")
 
@@ -1907,6 +1919,22 @@ class WinRAREngine(BaseEngine):
         logger.info(f"WinRAR 解压完成: {archive_str} → {dest_str}")
         return dest_path
 
+    def retry_rar_with_7z(
+        self, archive: str, dest: Path, password: Optional[str],
+        task_id: str, on_progress: Optional[Callable[[int], None]],
+    ) -> bool:
+        """共用当前引擎的进程登记和中止状态。补救提取不接受警告或空产物。"""
+        exe = _find_bundled_sevenzip()
+        if not exe:
+            return False
+        logger.info("[%s] 创建文件失败，使用内置 7-Zip 重试 RAR", task_id)
+        result = self._run_command(
+            [exe, "x", "-y", "-bsp1", f"-p{password or ''}", f"-o{dest}", "--", archive],
+            300, task_id=task_id, on_progress=on_progress, monitor_dest=dest,
+            archive_size=self._safe_file_size(Path(archive)),
+        )
+        return result.returncode == 0 and self._has_any_regular_file(dest)
+
     @staticmethod
     def _classify_exit_code(
         result: subprocess.CompletedProcess,
@@ -1956,7 +1984,14 @@ class WinRAREngine(BaseEngine):
                 "WinRAR 警告 (exit=%d): %s | %s",
                 code, archive_str, (result.stderr or result.stdout or ""))
             return
-        if code in (3, 5, 6, 7, 8, 9, 10, 12, 13, 255):
+        if code in (5, 9):
+            detail = (result.stderr or result.stdout or "").strip()
+            first = detail.splitlines()[0] if detail else ""
+            path = re.sub(r"^(?:无法创建|Cannot create)\s+", "", first, flags=re.I)
+            logger.error("WinRAR 落盘失败 exit=%d 路径长度=%s 详情=%s",
+                         code, len(path) if path != first else "未知", detail[:2048])
+            raise OutputWriteError(archive_str, code)
+        if code in (3, 6, 7, 8, 10, 12, 13, 255):
             raise ExtractionFailedError(
                 archive_str, code,
                 f"WinRAR exit code {code}: {result.stderr or result.stdout or ''}")
@@ -2035,7 +2070,7 @@ class WinRAREngine(BaseEngine):
                 except Exception as cb_err:
                     logger.debug(f"修复进度不确定态回调异常: {cb_err}")
 
-            logger.info(f"WinRAR 执行修复: {repair_cmd}")
+            logger.info("WinRAR 执行修复: %s", archive_str)
             repair_res = self._run_command(repair_cmd, timeout=min(timeout, 300), task_id=task_id)
 
             repaired_archive = None

@@ -19,6 +19,7 @@ python scripts/build_preview.py
 | 文件夹 | 按目录顺序登记，次卷及小文件保留跳过原因。待确认可单项覆写，中止后旧结果不能入队 | `test_directory_scan.py`、`test_v140_new_features.py` |
 | 归档识别 | 保护 APK、EXE、MSI，保留偏移校验、伪装重试、密码分流 | `test_disguise_and_whitelist.py`、`test_matrix_classification_fixes.py`、`test_v121_bugfixes.py` |
 | 嵌套 | 层数与暂停确认独立计数，密码取消不可误报成功 | `test_nesting_layers.py`、`test_encrypted_7z_and_retry.py` |
+| RAR 落盘 | 用临时加密 RAR 在含空格、完整成员路径超过 260 字符的目录核对内容。创建失败重试不得混入残片，写入失败不再询密，主体失败不交付、不删源，命令日志隐藏密码 | `test_rar_output.py`、`test_winrar_engine.py` |
 | 分卷 | 目录内复用索引，数字卷按等宽首卷判断，缺失标签最多展示 128 项，余项显示省略号 | `test_volume_index.py` |
 | 交付 | 同名任务结果分离，交付失败不删源。清理前核验卷组、身份、大小、修改时间及模式 | `test_delivery.py` |
 | 界面 | 四页、五列、七主题保留，表格仅缩短显示文本，原值供详情和重试使用 | `test_ui_quality.py`、`test_v140_ui_polish_p2.py`、`test_v140_ui_polish_p3.py` |

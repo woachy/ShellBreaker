@@ -47,6 +47,16 @@ class ExtractionFailedError(ShellBreakerError):
         super().__init__(f"解压失败 (exit={returncode}): {archive}")
 
 
+class OutputWriteError(ShellBreakerError):
+    """已确认的落盘错误，不能进入尝密、修复或试探跳过分支。"""
+
+    def __init__(self, archive: str, returncode: int):
+        self.archive = archive
+        self.returncode = returncode
+        reason = "无法创建文件" if returncode == 9 else "文件写入失败"
+        super().__init__(f"{reason} (WinRAR exit={returncode})，请检查路径、权限和磁盘空间")
+
+
 class ExtractionAbortedError(ShellBreakerError):
     """解压任务被用户手动中止。"""
     def __init__(self, task_id: str = "", message: str = "解压已被用户中止"):

@@ -17,6 +17,7 @@ from core.exceptions import (
     WrongPasswordError,
     ZipBombDetectedError,
     ExtractionFailedError,
+    OutputWriteError,
     SandboxError,
     ExtractionAbortedError,
 )
@@ -38,7 +39,7 @@ from core.sandbox import (
     record_rename_journal,
     remove_rename_journal,
 )
-from core.engine import BaseEngine
+from core.engine import BaseEngine, WinRAREngine
 from data.password_manager import PasswordManager, extract_contextual_passwords
 from data.config_manager import ConfigManager
 
@@ -245,11 +246,65 @@ class ExtractionPipeline:
         task_id: str,
         on_progress: Optional[Callable[[int], None]] = None,
     ):
-        if on_progress is not None and self._supports_kwarg(self._engine.extract, "on_progress"):
-            return self._engine.extract(
-                archive_str, dest, password=password, task_id=task_id, on_progress=on_progress
-            )
-        return self._engine.extract(archive_str, dest, password=password, task_id=task_id)
+        path = Path(dest)
+        can_retry = isinstance(self._engine, WinRAREngine) and (
+            not path.exists() or (path.is_dir() and not any(path.iterdir()))
+        )
+        try:
+            if on_progress is not None and self._supports_kwarg(self._engine.extract, "on_progress"):
+                return self._engine.extract(
+                    archive_str, dest, password=password, task_id=task_id, on_progress=on_progress
+                )
+            return self._engine.extract(archive_str, dest, password=password, task_id=task_id)
+        except OutputWriteError as failure:
+            if not can_retry or failure.returncode != 9 or not self._engine._is_rar_archive(Path(archive_str)):
+                raise
+            try:
+                if self._retry_rar_output(archive_str, path, password, task_id, on_progress):
+                    return path
+            except (OSError, ExtractionFailedError, PasswordRequiredError, WrongPasswordError) as exc:
+                logger.warning("[%s] RAR 创建失败后重试未成功: %s", task_id, exc)
+                raise failure from exc
+            raise
+
+    def _retry_rar_output(
+        self, archive: str, dest: Path, password: Optional[str],
+        task_id: str, on_progress: Optional[Callable[[int], None]],
+    ) -> bool:
+        """仅用于原本为空的沙箱目录。每次尝试独占空目录，禁止合并残片。"""
+        self._check_aborted(task_id)
+        short = ensure_unique_path(dest.parent / "r")
+        short.mkdir()
+        try:
+            success = False
+            if len(short.name) < len(dest.name):
+                logger.info("[%s] RAR 创建文件失败，短路径重试", task_id)
+                try:
+                    self._engine.extract(
+                        archive, short, password=password, task_id=task_id,
+                        on_progress=on_progress, strict_output=True,
+                    )
+                    success = self._engine._has_any_regular_file(short)
+                except OutputWriteError as exc:
+                    if exc.returncode != 9:
+                        raise
+                except ExtractionFailedError:
+                    logger.warning("[%s] 短路径重试仍未完整解出 RAR", task_id)
+            if not success:
+                self._check_aborted(task_id)
+                if not robust_rmtree(short):
+                    return False
+                short.mkdir()
+                if not self._engine.retry_rar_with_7z(archive, short, password, task_id, on_progress):
+                    return False
+            self._check_aborted(task_id)
+            if not robust_rmtree(dest):
+                return False
+            short.rename(dest)
+            return True
+        finally:
+            if short.exists():
+                robust_rmtree(short)
 
     def _engine_supports_repair(self, archive: Path) -> bool:
         """检查当前引擎是否对目标归档支持独立修复提取（兼容未实现该方法的旧 Mock 引擎）。"""
@@ -583,6 +638,9 @@ class ExtractionPipeline:
             else:
                 fail_reason = "文件损坏/格式错误"
                 logger.error(f"[{task_id}] {fail_reason}: {e}")
+        except OutputWriteError as e:
+            fail_reason = "用户手动中止" if self._task_is_aborted(task_id) else f"{Path(e.archive).name}：{e}"
+            logger.error("[%s] %s", task_id, fail_reason)
         except SandboxError as e:
             if self._task_is_aborted(task_id):
                 fail_reason = "用户手动中止"
@@ -1263,7 +1321,7 @@ class ExtractionPipeline:
                     skipped_archives.add(orig_candidate)
                     self._restore_layer_progress(task_id)
                     return False
-            except ExtractionAbortedError:
+            except (ExtractionAbortedError, OutputWriteError):
                 try:
                     os.replace(temp_archive, orig_candidate)
                 except OSError:
@@ -1374,6 +1432,18 @@ class ExtractionPipeline:
         except OSError:
             return []
 
+    @staticmethod
+    def _is_sole_nested_archive(archive: Path) -> bool:
+        """只对有真实归档签名的唯一主体报错。说明文件和次卷不算独立本体。"""
+        if not detect_archive_type(archive):
+            return False
+        return not any(
+            f != archive and f.is_file() and f.suffix.lower() not in ACCESSORY_EXTS
+            and f.name not in SandboxManager._SYSTEM_FILES and not f.name.startswith("._")
+            and not is_secondary_volume(f)
+            for f in archive.parent.iterdir()
+        )
+
     def extract_nested(
         self,
         task_id: str,
@@ -1467,10 +1537,12 @@ class ExtractionPipeline:
                     raise
                 except ExtractionFailedError as e:
                     logger.warning(f"[{task_id}] 嵌套解压失败: {archive.name} — {e}")
-                    skipped_archives.add(archive)
                     if temp_dest.exists():
                         shutil.rmtree(str(temp_dest), ignore_errors=True)
                     self._restore_layer_progress(task_id)
+                    if len(archives) == 1 and self._is_sole_nested_archive(archive):
+                        raise SandboxError(f"主体嵌套包解压失败: {archive.name} (exit={e.returncode})") from e
+                    skipped_archives.add(archive)
                     continue
 
                 has_output = temp_dest.exists() and any(temp_dest.iterdir())

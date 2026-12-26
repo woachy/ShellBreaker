@@ -39,6 +39,7 @@
 - **存在理由与易误删点**：Bandizip CLI、WinRAR/UnRAR 与内置 7-Zip 在加密 7z/RAR5/AES-ZIP 退出码、修复能力及系统环境上各有差异，切勿以“内置 7-Zip 够用”为由裁掉第三方引擎或合并特殊分流逻辑。
 - **行为边界**：
   - 保留：自动发现与手动指定三大引擎；`Bandizip.exe` 自动纠偏为 `bz.exe`/`bc.exe`；内置 `assets/bin/7z.exe + 7z.dll` 兜底。内置引擎遇 `.lz4`/`.zst` 优先寻找扩展解码器，不支持时提示切换；加密/错密/损坏分流与回显路径清洗（`_strip_archive_path_echo`）；已确认需要密码时，大包多密预检失败可回退常规尝密。单纯损坏不能误触密码弹窗，WinRAR 静默漏解加密成员不能报成功。
+  - UnRAR 含空格的长输出路径使用无尾分隔符的 `-op`，不支持该开关时兼容旧参数。WinRAR 创建失败（9）与写入失败（5）不能触发尝密。仅对从空沙箱目录开始的 RAR 创建失败，允许在更短的同级目录重试，再用内置 7-Zip 兜底。重试沿用任务中止状态和当前密码，拒绝警告、空产物及上次残片。命令日志隐藏密码参数。见 `tests/test_rar_output.py`。
   - 可重构：进程调度与子进程输出解析内部实现。
 - **代码与测试**：`core/engine.py`、`core/pipeline.py`；`tests/test_phase3.py`、`tests/test_winrar_engine.py`、`tests/test_encrypted_7z_and_retry.py`、`tests/test_matrix_classification_fixes.py`、`tests/test_v121_bugfixes.py`。
 - **状态与权限**：`Active`｜变更需用户授权。
@@ -47,6 +48,7 @@
 - **存在理由与易误删点**：多层套娃解压既要防误拆游戏/程序原生目录，又要防嵌套过深死循环，更严禁在用户取消内层密码输入时“软跳过”并误报整包成功。
 - **行为边界**：
   - 保留：原生业务文件夹熔断，`.iso` 不作为伪装后缀改名。保留 `__MACOSX` 元数据清理；双计数器（`total` 累计驱动绿格进度，`cycle` 触发三态暂停确认弹窗：继续/停止并保留/彻底取消）；错密、预检及试探回滚不增加层数。内层加密包用户取消密码输入必须清理沙箱、报失败且绝不删源；纯数字分卷合卷后孤儿包继续走魔数与密码解密。
+  - 已确认的落盘失败无法恢复，或有归档签名的唯一标准嵌套主体解压失败时，任务失败、不交付、不删源。配件和次卷不算独立本体。保留普通伪装试探回滚和附属包软跳过。见 `tests/test_rar_output.py`。
   - 可重构：嵌套循环控制结构与弹窗 UI 组件内部实现。
 - **代码与测试**：`core/pipeline.py`、`ui/widgets/nested_limit_dialog.py`；`tests/test_nesting_layers.py`、`tests/test_phase0_phase1.py`、`tests/test_matrix_classification_fixes.py`、`tests/test_v130_phase0.py`。
 - **状态与权限**：`Active`｜变更需用户授权。
