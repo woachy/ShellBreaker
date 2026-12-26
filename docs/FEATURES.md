@@ -178,6 +178,7 @@
 - **存在理由与易误删点**：GitHub API 在无鉴权环境易遇 403 限流，因此保留了三通道回退（Releases API → `latest.json` → GitHub Web 解析）与四重校验（大小/`MZ` 头/SHA-256/`--version` 预演），不可合并删减。
 - **行为边界**：
   - 保留：三通道检查与自动检查 12h 节流；支持代理与镜像加速前缀；断点续传，大小至少 2 字节，已知大小时须相等，缺 SHA-256 拒绝下载。保留 `MZ`、摘要和版本验证。仅打包版自替换，保留 `.old` 备份、失败回滚、`--apply-update` 自举与提权后降权重启。替换不得覆盖用户数据或清空日志，检查可写 `logs/update_cache.json`；队列有未完成任务、监听有待处理文件或目录扫描运行中时延后重启；版本号唯一来源 `core/version.py`。
+  - 单文件更新后独立解包，避免旧版退出时清理新版正在使用的 Qt 插件。旧版直接拉起同路径新程序时，`scripts/pyi_update_restart.py` 在 Qt 初始化前转发一次，保留等待和清理参数。普通启动和版本检查不转发。
   - 可重构：HTTP 客户端封装与弹窗样式细节。
 - **代码与测试**：`core/updater.py`、`core/version.py`、`ui/widgets/update_dialog.py`、`ui/main_window.py`；`tests/test_v130_phase1_updater.py`、`tests/test_v130_phase0.py`、`tests/test_directory_scan.py`。
 - **状态与权限**：`Active`｜变更需用户授权。

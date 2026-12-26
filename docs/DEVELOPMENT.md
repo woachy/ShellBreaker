@@ -24,6 +24,7 @@ python scripts/build_preview.py
 | 交付 | 同名任务结果分离，交付失败不删源。清理前核验卷组、身份、大小、修改时间及模式 | `test_delivery.py` |
 | 界面 | 四页、五列、七主题保留，表格仅缩短显示文本，原值供详情和重试使用 | `test_ui_quality.py`、`test_v140_ui_polish_p2.py`、`test_v140_ui_polish_p3.py` |
 | 更新 | 运行中的目录扫描也算未完成工作，保留延后更新和失败回滚 | `test_v130_phase1_updater.py`、`test_directory_scan.py` |
+| 单文件升级 | 隔离旧版实际点击更新，核对新版哈希、独立解包、主窗口就绪、旧进程退出、备份清理和设置保留 | `test_v130_phase1_updater.py`、实际打包版 |
 
 ## 模块边界
 

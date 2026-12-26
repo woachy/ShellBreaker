@@ -1605,6 +1605,7 @@ def apply_self_update_and_relaunch(
                 subprocess.Popen(
                     [str(target), "--wait-pids", pids_csv, "--cleanup-old"],
                     cwd=str(target.parent),
+                    env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
                     close_fds=True,
                     creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
                 )
@@ -1633,6 +1634,7 @@ def apply_self_update_and_relaunch(
                     "--relaunch",
                 ],
                 cwd=str(staged.parent),
+                env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
                 close_fds=True,
                 creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
             )
@@ -1832,6 +1834,7 @@ def run_cli_apply_update(
                 subprocess.Popen(
                     [str(target), "--cleanup-old"],
                     cwd=str(target.parent),
+                    env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
                     close_fds=True,
                     creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
                 )

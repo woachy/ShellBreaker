@@ -837,6 +837,24 @@ class TestSelfUpdateReplaceAndCLI(unittest.TestCase):
             self.assertTrue(ok_frozen)
             self.assertEqual(reason_frozen, "")
 
+    def test_legacy_restart_hook_only_for_direct_update_child(self):
+        import runpy
+
+        hook = PROJECT_ROOT / "scripts" / "pyi_update_restart.py"
+        argv = ["ShellBreaker.exe", "--wait-pids", "10,11", "--cleanup-old"]
+        with patch("subprocess.Popen") as spawn, patch("os._exit") as exit_process:
+            for args, parent in ((argv, 12), (argv[:3], 11), (["ShellBreaker.exe", "--version"], 10)):
+                with patch.object(sys, "argv", args), patch("os.getppid", return_value=parent):
+                    runpy.run_path(str(hook))
+            spawn.assert_not_called()
+            exit_process.assert_not_called()
+            with patch.object(sys, "argv", argv), patch("os.getppid", return_value=11):
+                runpy.run_path(str(hook))
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args[0], [sys.executable, *argv[1:]])
+            self.assertEqual(spawn.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+            exit_process.assert_called_once_with(0)
+
     def test_fast_path_replace_and_lossless_rollback(self):
         target = self.tmp / "ShellBreaker.exe"
         staged = self.tmp / "ShellBreaker.exe.new"
@@ -846,6 +864,7 @@ class TestSelfUpdateReplaceAndCLI(unittest.TestCase):
         spawned: list[list[str]] = []
 
         def fake_popen(cmd, **kwargs):
+            self.assertEqual(kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
             spawned.append(list(cmd))
             return MagicMock()
 
