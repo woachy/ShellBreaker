@@ -2,7 +2,9 @@
 
 [简体中文](README.md) · **English**
 
-Drop a batch of archives or an entire folder into ShellBreaker. It groups split volumes, tries your saved passwords, and unpacks nested archives one layer at a time.
+ShellBreaker is a batch archive extractor for Windows. It **unpacks nested archives layer by layer** and recognizes archives disguised as `.mp4` or `.jpg` files, as well as archives appended to images or videos.
+
+Drop in multiple files or an entire folder. ShellBreaker groups the parts of each split archive, checks for missing parts, and extracts each set starting with the first volume. For encrypted archives, it looks for password hints in filenames and text files in the same folder, then tries frequently used passwords first. Each task gets its own output folder, and the original archives are kept by default.
 
 **[Download for Windows](https://github.com/woachy/ShellBreaker/releases/latest)** · [Changelog (Chinese)](CHANGELOG.md) · [Report an issue](https://github.com/woachy/ShellBreaker/issues)
 

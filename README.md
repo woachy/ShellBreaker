@@ -2,7 +2,9 @@
 
 **简体中文** · [English](README.en.md)
 
-拖入一批压缩包或整个文件夹，ShellBreaker 会自动识别分卷、尝试已保存的密码，逐层解开嵌套的压缩包。
+ShellBreaker 是一款 Windows 批量解压工具，支持**逐层解开嵌套压缩包**，也能识别改成 `.mp4`、`.jpg` 等后缀的压缩包，以及拼接在图片或视频末尾的压缩包（图种）。
+
+拖入多个文件或整个文件夹后，程序会自动识别同一压缩包的各个分卷，检查是否缺卷，并从首卷开始解压。遇到加密包时，会从文件名和同目录的说明文件中查找密码线索，再按使用频率尝试已保存的密码。每个任务的解压结果单独存放在一个文件夹中，默认保留原压缩包。
 
 **[下载 Windows 版](https://github.com/woachy/ShellBreaker/releases/latest)** · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/woachy/ShellBreaker/issues)
 
