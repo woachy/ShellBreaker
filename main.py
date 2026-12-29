@@ -6,6 +6,7 @@ import sys
 import os
 import logging
 import logging.handlers
+import re
 import traceback
 from pathlib import Path
 from typing import Optional
@@ -56,6 +57,20 @@ logger = logging.getLogger("ShellBreaker")
 _hooks_initialized = False
 
 
+class _LogFormatter(logging.Formatter):
+    """文件名、路径和异常文本也可能带有显式密码提示。只改写最终日志。"""
+
+    _hint = re.compile(
+        r"((?:密码|密碼|解压码|解壓碼|提取码|提取碼|password|passwd|pwd)"
+        r"[】\]]?[ \t]*[:：=][ \t]*)[^\r\n]+",
+        re.IGNORECASE,
+    )
+
+    def format(self, record: logging.LogRecord) -> str:
+        # 密码可包含空格和标点，匹配到明确标记后遮住该行余下内容。
+        return self._hint.sub(r"\1***", super().format(record))
+
+
 # --------------- 全局防崩溃兜底 ---------------
 def _global_exception_hook(exc_type, exc_value, exc_tb):
     """捕获所有未处理的异常，写入日志并弹窗，绝不允许主程序闪退。"""
@@ -92,10 +107,11 @@ def setup_logging_and_hooks() -> None:
         if sys.stdout is not None:
             handlers.append(logging.StreamHandler(sys.stdout))
 
+        formatter = _LogFormatter(LOG_FORMAT, LOG_DATEFMT)
+        for handler in handlers:
+            handler.setFormatter(formatter)
         logging.basicConfig(
             level=logging.DEBUG,
-            format=LOG_FORMAT,
-            datefmt=LOG_DATEFMT,
             handlers=handlers,
         )
         _hooks_initialized = True

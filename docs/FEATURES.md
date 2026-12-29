@@ -40,6 +40,7 @@
 - **行为边界**：
   - 保留：自动发现与手动指定三大引擎；`Bandizip.exe` 自动纠偏为 `bz.exe`/`bc.exe`；内置 `assets/bin/7z.exe + 7z.dll` 兜底。内置引擎遇 `.lz4`/`.zst` 优先寻找扩展解码器，不支持时提示切换；加密/错密/损坏分流与回显路径清洗（`_strip_archive_path_echo`）；已确认需要密码时，大包多密预检失败可回退常规尝密。单纯损坏不能误触密码弹窗，WinRAR 静默漏解加密成员不能报成功。
   - UnRAR 含空格的长输出路径使用无尾分隔符的 `-op`，不支持该开关时兼容旧参数。WinRAR 创建失败（9）与写入失败（5）不能触发尝密。仅对从空沙箱目录开始的 RAR 创建失败，允许在更短的同级目录重试，再用内置 7-Zip 兜底。重试沿用任务中止状态和当前密码，拒绝警告、空产物及上次残片。命令日志隐藏密码参数。见 `tests/test_rar_output.py`。
+  - 验密超时不得把含密码的命令写入日志。引擎回显中的密码在日志截断前遮盖，错误分类仍使用原始输出。见 `tests/test_password_logging.py`。
   - 可重构：进程调度与子进程输出解析内部实现。
 - **代码与测试**：`core/engine.py`、`core/pipeline.py`；`tests/test_phase3.py`、`tests/test_winrar_engine.py`、`tests/test_encrypted_7z_and_retry.py`、`tests/test_matrix_classification_fixes.py`、`tests/test_v121_bugfixes.py`。
 - **状态与权限**：`Active`｜变更需用户授权。
@@ -74,6 +75,7 @@
 - **存在理由与易误删点**：批量处理同来源加密资源时，按频次排序尝密、自动从文件名与同目录文本（自适应编码）嗅探密码并把成功密码自动入库，是核心省力卖点。
 - **行为边界**：
   - 保留：频次排序尝密、上下文密码置顶、新密码验证成功后入库；密码库页支持实时检索、明文/掩码切换、手动添加、批量删除与复制。
+  - 密码库操作日志不得输出密码或标签。文件日志与控制台对路径、异常中形如 `密码=…`、`pwd:…` 的明确提示遮盖该行余文。无标记的文件名仍可能包含敏感内容。见 `main.py`、`tests/test_password_logging.py`。
   - 可重构：存储读写封装与嗅探正则集合优化（不得降低已有召回）。
 - **代码与测试**：`data/password_manager.py`、`core/pipeline.py`、`ui/pages/passwords_page.py`；`tests/test_feature_updates.py`、`tests/test_phase2.py`、`tests/test_v130_phase2_monet_ui.py`。
 - **状态与权限**：`Active`｜变更需用户授权。

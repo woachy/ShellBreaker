@@ -719,7 +719,7 @@ class PasswordManager:
                 if item["password"] == password:
                     idx = i
                     break
-            logger.info(f"密码已添加/更新 [索引={idx}]，标签: {tag}")
+            logger.info("密码已添加/更新 [索引=%d]", idx)
             return idx
 
     def _record_usage(self, password: str, tag: str = "", default_tag: str = "[自动入库]") -> None:
@@ -755,7 +755,7 @@ class PasswordManager:
                     "last_used": now,
                 })
             self._persist()
-            logger.info(f"密码频次已自学习自增: '{pwd}'")
+            logger.info("密码使用频次已更新")
 
     def record_hit(self, password: str, tag: str = ""):
         """
@@ -824,11 +824,11 @@ class PasswordManager:
                     target_idx = i
                     break
             if target_idx is None:
-                logger.warning(f"删除失败：未找到密码记录 '{password}'")
+                logger.warning("删除失败：未找到密码记录")
                 return False
-            removed = self._cache.pop(target_idx)
+            self._cache.pop(target_idx)
             self._persist()
-            logger.info(f"密码已精确删除: '{password}', 标签: {removed.get('tag')}")
+            logger.info("密码已精确删除 [索引=%d]", target_idx)
             return True
 
     def delete(self, index: int) -> dict[str, Any] | None:
@@ -843,7 +843,7 @@ class PasswordManager:
                 return None
             removed = self._cache.pop(index)
             self._persist()
-            logger.info(f"密码已删除 [索引={index}]，标签: {removed.get('tag')}")
+            logger.info("密码已删除 [索引=%d]", index)
             return removed
 
     def clear_all(self) -> int:

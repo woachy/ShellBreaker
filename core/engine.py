@@ -33,6 +33,14 @@ logger = logging.getLogger("ShellBreaker.Engine")
 _PERCENT_RE = re.compile(r"(\d{1,3})\s*%")
 
 
+def _log_excerpt(text: str, limit: int, *passwords: Optional[str]) -> str:
+    """仅处理日志副本。先覆盖跨越截断位置的密码，再截取诊断信息。"""
+    for password in passwords:
+        if password and password in text[:limit + len(password)]:
+            text = text.replace(password, "***")
+    return text[:limit]
+
+
 class EngineType(Enum):
     BANDIZIP = auto()
     WINRAR = auto()
@@ -480,7 +488,8 @@ def _test_7z_header_password(
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        logger.debug(f"7z 加密头验密子进程异常 ({resolved}): {exc}")
+        # TimeoutExpired 的字符串包含完整命令及密码参数。
+        logger.debug("7z 加密头验密子进程异常: %s", type(exc).__name__)
         return False
     return proc.returncode == 0
 
@@ -521,7 +530,7 @@ def _test_7z_content_password(
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
-            logger.debug(f"7z 内容加密验密子进程异常 ({resolved}): {exc}")
+            logger.debug("7z 内容加密验密子进程异常: %s", type(exc).__name__)
             return None
 
     if smallest_member:
@@ -770,7 +779,21 @@ class BaseEngine:
         early_abort_repeat_token: Optional[str] = None,
         early_abort_repeat_threshold: int = 8,
     ) -> subprocess.CompletedProcess:
-        logger.debug("执行命令: %s", ["-p***" if str(a).lower().startswith("-p") else a for a in cmd])
+        safe_cmd = []
+        log_secrets = []
+        for arg in cmd:
+            if str(arg)[:2].lower() == "-p":
+                # Bandizip 用 -p:值，7-Zip / WinRAR 用 -p值。
+                value = str(arg)[2:]
+                if value and not (
+                    (value == ":" and isinstance(self, BandizipEngine))
+                    or (value == "-" and isinstance(self, WinRAREngine))
+                ):
+                    log_secrets.append(value.removeprefix(":") or value)
+                safe_cmd.append("-p***")
+            else:
+                safe_cmd.append(arg)
+        logger.debug("执行命令: %s", safe_cmd)
         if task_id:
             with self._lock:
                 if task_id in self._aborted_task_ids:
@@ -900,7 +923,7 @@ class BaseEngine:
                         proc.kill()
                     except Exception:
                         pass
-                    raise subprocess.TimeoutExpired(cmd, timeout)
+                    raise subprocess.TimeoutExpired(safe_cmd, timeout)
 
                 wait_slice = 0.1
                 if timeout is not None:
@@ -968,10 +991,11 @@ class BaseEngine:
             stderr = self._decode_output(b"".join(stderr_chunks))
 
             logger.debug(f"引擎退出码: {retcode}")
-            if stdout:
-                logger.debug(f"引擎 stdout (前200): {stdout[:200]}")
-            if stderr:
-                logger.debug("引擎 stderr (前 2048 字符): %s", stderr[:2048])
+            if logger.isEnabledFor(logging.DEBUG):
+                if stdout:
+                    logger.debug("引擎 stdout (前200): %s", _log_excerpt(stdout, 200, *log_secrets))
+                if stderr:
+                    logger.debug("引擎 stderr (前 2048 字符): %s", _log_excerpt(stderr, 2048, *log_secrets))
 
             if task_id and self.is_aborted(task_id):
                 raise ExtractionAbortedError(task_id, "任务已被用户中止")
@@ -1982,14 +2006,14 @@ class WinRAREngine(BaseEngine):
         if code == 1:
             logger.warning(
                 "WinRAR 警告 (exit=%d): %s | %s",
-                code, archive_str, (result.stderr or result.stdout or ""))
+                code, archive_str, _log_excerpt(result.stderr or result.stdout or "", 2048, password_used))
             return
         if code in (5, 9):
             detail = (result.stderr or result.stdout or "").strip()
             first = detail.splitlines()[0] if detail else ""
             path = re.sub(r"^(?:无法创建|Cannot create)\s+", "", first, flags=re.I)
             logger.error("WinRAR 落盘失败 exit=%d 路径长度=%s 详情=%s",
-                         code, len(path) if path != first else "未知", detail[:2048])
+                         code, len(path) if path != first else "未知", _log_excerpt(detail, 2048, password_used))
             raise OutputWriteError(archive_str, code)
         if code in (3, 6, 7, 8, 10, 12, 13, 255):
             raise ExtractionFailedError(
@@ -2542,7 +2566,7 @@ class SevenZipEngine(BaseEngine):
                 logger.warning(
                     "7-Zip 非致命警告 (exit=1，已产出有效文件): %s | %s",
                     archive_str,
-                    (result.stderr or result.stdout or "")[:200],
+                    _log_excerpt(result.stderr or result.stdout or "", 200, password),
                 )
             elif using_bundled_lz4_zst and not self._is_password_error(combined, archive_str):
                 self._raise_lz4_zst_unsupported(archive_str, result.returncode)
