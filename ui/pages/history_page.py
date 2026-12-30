@@ -161,6 +161,38 @@ class _RowActionsWidget(QWidget):
         super().paintEvent(event)
 
 
+class _HistoryTable(QTableWidget):
+    """行数据始终完整，操作按钮在行进入视口或被直接读取时创建。"""
+
+    def __init__(self, page: HistoryPage, parent: QWidget):
+        super().__init__(0, len(HEADERS), parent)
+        self._page = weakref.ref(page)
+
+    def cellWidget(self, row: int, column: int) -> QWidget | None:  # noqa: N802
+        widget = super().cellWidget(row, column)
+        page = self._page()
+        if widget is None and page is not None and column == page.COL_ACTIONS:
+            item = self.item(row, column)
+            if item is not None:
+                widget = page._make_actions_widget(item.data(Qt.ItemDataRole.UserRole))
+                self.setCellWidget(row, column, widget)
+        return widget
+
+    def ensure_visible_actions(self) -> None:
+        page = self._page()
+        # QStackedWidget 切页时暂时禁用绘制，Show 事件仍需准备首屏按钮。
+        if page is None or not self.isVisible():
+            return
+        # rowAt 直接跳过搜索隐藏的行，也包含上下边缘只显示一部分的行。
+        y = 0
+        while y < self.viewport().height():
+            row = self.rowAt(y)
+            if row < 0:
+                break
+            self.cellWidget(row, page.COL_ACTIONS)
+            y = max(y + 1, self.rowViewportPosition(row) + self.rowHeight(row))
+
+
 class HistoryPage(QWidget):
     """独立「历史解压记录」页面。"""
 
@@ -270,7 +302,7 @@ class HistoryPage(QWidget):
         card_lay.addWidget(card_header)
 
         # ---- 表格 ----
-        self.table = QTableWidget(0, len(HEADERS), self.history_card)
+        self.table = _HistoryTable(self, self.history_card)
         self.table.setObjectName("HistoryTable")
         self.table.setHorizontalHeaderLabels(HEADERS)
         self.table.verticalHeader().setVisible(False)
@@ -340,6 +372,7 @@ class HistoryPage(QWidget):
         empty_lay.addStretch(1)
 
         self.table.viewport().installEventFilter(self)
+        self.table.verticalScrollBar().valueChanged.connect(self.table.ensure_visible_actions)
 
         # ---- 信号绑定 ----
         self.search_input.textChanged.connect(self._on_search_text_changed)
@@ -476,15 +509,18 @@ class HistoryPage(QWidget):
 
     def set_records(self, records: list[dict]) -> None:
         """全量刷新历史记录列表并按当前搜索框关键词实时过滤渲染。"""
-        self._records = [_normalize_record(r) for r in (records or []) if isinstance(r, dict)]
+        normalized = [_normalize_record(r) for r in (records or []) if isinstance(r, dict)]
+        if normalized and normalized == self._records and self.table.rowCount() == len(normalized):
+            self.apply_search_filter()
+            return
+        self._records = normalized
 
         self.table.setUpdatesEnabled(False)
         self.table.blockSignals(True)
         try:
             self.table.setRowCount(0)
+            self.table.setRowCount(len(self._records))
             for row, rec in enumerate(self._records):
-                self.table.insertRow(row)
-
                 time_item = QTableWidgetItem(rec["finished_at"])
                 time_item.setData(Qt.ItemDataRole.UserRole, rec)
                 time_item.setToolTip(rec["finished_at"])
@@ -517,7 +553,6 @@ class HistoryPage(QWidget):
                 actions_item = QTableWidgetItem("")
                 actions_item.setData(Qt.ItemDataRole.UserRole, rec)
                 self.table.setItem(row, self.COL_ACTIONS, actions_item)
-                self.table.setCellWidget(row, self.COL_ACTIONS, self._make_actions_widget(rec))
         finally:
             self.table.blockSignals(False)
             self.table.setUpdatesEnabled(True)
@@ -535,10 +570,10 @@ class HistoryPage(QWidget):
         query = (self.search_input.text() if keyword is None else keyword).strip().lower()
         visible = 0
         for row in range(self.table.rowCount()):
-            rec = self._record_at_row(row)
             if not query:
                 matched = True
             else:
+                rec = self._record_at_row(row)
                 haystack = " ".join(
                     (
                         rec.get("filename", ""),
@@ -555,6 +590,7 @@ class HistoryPage(QWidget):
             if matched:
                 visible += 1
         self.update_empty_state(visible_count=visible)
+        self.table.ensure_visible_actions()
         return visible
 
     def _record_at_row(self, row: int) -> dict[str, str]:
@@ -633,6 +669,7 @@ class HistoryPage(QWidget):
             QEvent.Type.Show,
         ):
             self._resize_empty()
+            self.table.ensure_visible_actions()
         return super().eventFilter(obj, event)
 
     def showEvent(self, event) -> None:  # noqa: N802

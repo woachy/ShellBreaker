@@ -1485,7 +1485,7 @@ def cleanup_stale_update_files(
     try:
         if target_dir.is_dir():
             for entry in target_dir.iterdir():
-                if entry.is_file() and entry.name.lower().endswith(".exe.old"):
+                if entry.name.lower().endswith(".exe.old") and entry.is_file():
                     _unlink_with_retry(entry, retries=retries)
     except OSError:
         pass
@@ -1497,10 +1497,7 @@ def cleanup_stale_update_files(
             if updates_dir.is_dir():
                 cur_exe_norm = os.path.normcase(os.path.realpath(sys.executable))
                 for entry in updates_dir.iterdir():
-                    if not entry.is_file():
-                        continue
-                    low = entry.name.lower()
-                    if low.endswith(".updater.exe") or low.endswith(".exe.old"):
+                    if entry.name.lower().endswith((".updater.exe", ".exe.old")) and entry.is_file():
                         try:
                             if os.path.normcase(os.path.realpath(str(entry))) == cur_exe_norm:
                                 continue

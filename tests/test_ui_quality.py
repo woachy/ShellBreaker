@@ -10,6 +10,62 @@ from ui.theme.theme_manager import ensure_theme, get_current_theme, set_theme
 from ui.theme.tokens import PAGE_MARGIN, VALID_THEME_IDS
 
 
+def test_history_actions_follow_viewport_search_and_replacement():
+    from PySide6.QtWidgets import QPushButton, QStackedWidget, QTableWidget, QWidget
+    from ui.pages.history_page import HistoryPage
+
+    page = HistoryPage()
+    stack = QStackedWidget()
+    stack.resize(1160, 600)
+    stack.addWidget(QWidget())
+    stack.addWidget(page)
+    stack.show()
+    QApplication.processEvents()
+    table = page.table
+    actions = page.COL_ACTIONS
+    records = [dict(id=str(i), src_path=f"sample-{i}.zip") for i in range(500)]
+    retried, deleted = [], []
+    page.reextract_requested.connect(retried.append)
+    page.delete_requested.connect(deleted.append)
+
+    def rendered(row):
+        # 调用 Qt 基类，避免直接读取的兼容路径代替真实的可见行加载。
+        return QTableWidget.cellWidget(table, row, actions)
+
+    def click(row, label):
+        buttons = rendered(row).findChildren(QPushButton)
+        next(b for b in buttons if b.text() == label).click()
+
+    try:
+        page.set_records(records)
+        assert table.rowCount() == 500
+        assert rendered(0) is None and rendered(499) is None
+        assert table.cellWidget(300, actions) is not None
+        stack.setCurrentWidget(page)
+        QApplication.processEvents()
+        first = rendered(0)
+        assert first is not None and first.isVisible() and rendered(499) is None
+        page.set_records(records)
+        assert rendered(0) is first
+        table.scrollToBottom()
+        QApplication.processEvents()
+        click(499, "再次解压")
+        page.search_input.setText("sample-217.zip")
+        QApplication.processEvents()
+        click(217, "删除")
+        page.set_records([dict(id="changed", src_path="new/sample-217.zip")])
+        QApplication.processEvents()
+        click(0, "再次解压")
+        click(0, "删除")
+        assert retried == ["sample-499.zip", "new/sample-217.zip"]
+        assert deleted == ["217", "changed"]
+        page.set_records([])
+        assert table.rowCount() == 0 and not page.btn_clear_all.isEnabled()
+    finally:
+        stack.close()
+        stack.deleteLater()
+
+
 def test_task_display_preserves_engine_details_and_filename_suffix():
     page = TasksPage()
     page.resize(900, 540)

@@ -920,6 +920,10 @@ class TestMediumHardeningAndVersion:
             f"main.LOG_DIR = pathlib.Path({str(tmp_path / 'isolated_logs')!r})\n"
             "main.LOG_FILE = main.LOG_DIR / 'app.log'\n"
             "rc = main.main(['main.py', '--version'])\n"
+            "assert not {'PySide6.QtWidgets', 'core.pipeline', 'core.task_queue'} & sys.modules.keys()\n"
+            "from core import ExtractionPipeline, TaskQueue\n"
+            "assert ExtractionPipeline is sys.modules['core.pipeline'].ExtractionPipeline\n"
+            "assert TaskQueue is sys.modules['core.task_queue'].TaskQueue\n"
             "sys.exit(rc)\n"
         )
         res = subprocess.run(

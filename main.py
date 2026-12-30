@@ -11,10 +11,6 @@ import traceback
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtWidgets import QApplication, QMessageBox
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QIcon
-
 try:
     from core.version import __version__
 except ImportError:
@@ -78,6 +74,8 @@ def _global_exception_hook(exc_type, exc_value, exc_tb):
     logger.critical(f"未捕获的异常:\n{tb_text}")
 
     # 如果已有 QApplication 实例，弹窗提示
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
     app = QApplication.instance()
     if app is not None:
         QMessageBox.critical(
@@ -178,6 +176,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     if wait_pids:
         wait_for_pids_exit(wait_pids, timeout_sec=15.0)
     cleanup_stale_update_files(retries=4 if cleanup_old else 1)
+
+    # 版本预检和更新替换进程无需构造界面或加载 QtWidgets。
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
 
     setup_logging_and_hooks()
 

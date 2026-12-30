@@ -37,6 +37,17 @@ v1.4.0 先跑 `tests/test_batch_resume.py`。用临时嵌套加密包检查单�
 - `core/pipeline.py` 在启用删源时记录文件快照。文件元数据无法检测所有原地修改，最后一次检查与文件删除也有时间差。重要文件建议保留源包。
 - `ui/widgets/shell.py` 负责背景缓存，`ui/widgets/nested_limit_dialog.py` 负责嵌套确认。原主窗口模块继续提供对应名称。
 
+## 单文件启动对照
+
+退出所有 ShellBreaker 实例，测试期间不要另起实例或向程序发送文件。在 Windows 下传入两个可信的本地构建。脚本只复制 EXE 到新建的系统临时目录，生成模拟历史和测试 ZIP，关闭自动更新和监听。每轮先检查进程和单实例管道，再用系统窗口插件交替运行两版。脚本只向本轮启动日志匹配到的子进程主窗口发送关闭消息。保留临时目录中的样本、日志和输出以便复核。
+
+```powershell
+python scripts/benchmark_startup.py dist/ShellBreaker.exe dist/preview/ShellBreaker.exe --history 0 --runs 10
+python scripts/benchmark_startup.py dist/ShellBreaker.exe dist/preview/ShellBreaker.exe --history 500 --runs 10
+```
+
+从父进程启动前计时，单位毫秒。child 为单文件子进程创建，log 为首条启动记录，show 为主窗口显示日志，accepted 为事件循环接收一个命令行路径。每次还要求历史新增成功记录且测试源包保留。日志轮询间隔约 10 ms。报告中位数、P90、文件大小及首轮差异。不能把 show 当作首帧完成，或把命令行接收当作鼠标拖放。另做历史页首次切换、滚动、搜索、替换记录与高 DPI 操作测试，避免只把等待移到首次点击。
+
 ## 安装包测试
 
 在新的空目录验证 wheel，避免当前工作树掩盖入口或资源缺失。

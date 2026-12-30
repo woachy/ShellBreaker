@@ -815,6 +815,36 @@ class TestDownloadAndVerify(unittest.TestCase):
 # ==================== 4. 替换、回滚、自举 CLI 与参数剥离 ====================
 
 
+def test_startup_cleanup_filters_names_before_file_probes(tmp_path, monkeypatch):
+    app, cache = tmp_path / "app", tmp_path / "updates"
+    app.mkdir()
+    cache.mkdir()
+    running = cache / "current.updater.exe"
+    keep = [app / "normal.zip", app / "manual.updater.exe", cache / "update_cache.json", running]
+    stale = [app / "test.EXE.OLD", cache / "test.updater.exe", cache / "test.exe.old"]
+    for path in keep + stale:
+        path.touch()
+    folder = app / "folder.exe.old"
+    folder.mkdir()
+    monkeypatch.setattr(updater_mod, "_get_app_root", lambda: app)
+    monkeypatch.setattr(updater_mod, "_get_local_appdata_update_dir", lambda: cache)
+    monkeypatch.setattr(sys, "executable", str(running))
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    checked = []
+    is_file = Path.is_file
+
+    def track(path):
+        checked.append(path)
+        return is_file(path)
+
+    with monkeypatch.context() as local:
+        local.setattr(Path, "is_file", track)
+        cleanup_stale_update_files()
+    assert not set(keep[:3]).intersection(checked)
+    assert folder.is_dir() and all(path.exists() for path in keep)
+    assert not any(path.exists() for path in stale)
+
+
 class TestSelfUpdateReplaceAndCLI(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="sb_p1_rep_")).resolve()

@@ -142,8 +142,8 @@
 - **存在理由与易误删点**：历史记录跨会话保留并支持搜索、定位与再次解压，不同于当前任务表中的单次重试；历史再次解压需直通启动并保留受保护文件放行语义。
 - **行为边界**：
   - 保留：持久化至 `data/history.json`（原子写盘、上限 500 条），仅记录终态（成功/失败/中止），**严禁记录「已跳过」项**；支持搜索、定位输出/源路径、单条删除、清空及一键再次解压（直通 `force_auto_start=True`，按需传 `allow_protected` 并切回任务页）。
-  - 可重构：列表渲染与内部检索实现。
-- **代码与测试**：`data/history_manager.py`、`ui/pages/history_page.py`、`ui/main_window.py`；`tests/test_v140_new_features.py`、`tests/test_v140_ui_polish_p3.py`、`tests/test_contracts.py`。
+  - 全量行数据和搜索立即可用。操作按钮在行进入视口或直接调用 `cellWidget` 时创建。滚动、过滤、调整窗口及替换记录后，按钮仍须对应当前记录。可重构列表渲染与内部检索实现。
+- **代码与测试**：`data/history_manager.py`、`ui/pages/history_page.py`、`ui/main_window.py`；`tests/test_v140_new_features.py`、`tests/test_v140_ui_polish_p3.py`、`tests/test_ui_quality.py`、`tests/test_contracts.py`。
 - **状态与权限**：`Active`｜变更需用户授权。
 
 ### `FLOW-006` 监听文件夹自动破壳与单实例 IPC
@@ -195,6 +195,7 @@
 - **存在理由与易误删点**：正式分发为单文件便携 EXE（`data/`、`logs/` 同级存放），同时仓库维护可源码树外安装的 Python wheel 与预览构建脚本。
 - **行为边界**：
   - 保留：便携数据目录隔离；`ShellBreaker.exe --version` 无锁快路径；`scripts/build_preview.py` 隔离预览产物和便携数据，但与正式版共享单实例；`pyproject.toml` 打包入口与内置 7-Zip/图标/许可资源并可通过 `scripts/check_install.py` 源码树外验证。
+  - `--version` 读取元信息时不加载任务调度器和 QtWidgets。保留 `from core import ExtractionPipeline, TaskQueue` 的类身份。版本预检不代替真实 GUI 启动验收。
   - 可重构：打包排除列表优化（不得破坏运行时资源）。
 - **代码与测试**：`main.py`、`tests/test_v130_phase0.py`、`pyproject.toml`、`ShellBreaker.spec`、`scripts/build_preview.py`、`scripts/check_install.py`、`.github/workflows/ci.yml`。
 - **状态与权限**：`Active`｜变更需用户授权。
