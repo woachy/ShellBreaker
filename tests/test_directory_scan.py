@@ -2,6 +2,7 @@
 import threading
 import time
 from zipfile import ZipFile
+from unittest.mock import patch
 
 from PySide6.QtCore import QEventLoop, QTimer
 
@@ -54,7 +55,8 @@ def test_cancel_discards_old_results_and_next_scan_succeeds(tmp_path, monkeypatc
         assert not window.history_manager.get_records()
     finally:
         release.set()
-        window.close()
+        with patch.object(window, "confirm_exit", return_value=True):
+            window.close()
 
 
 def test_scan_error_recovery_and_real_extraction(tmp_path):
@@ -80,4 +82,5 @@ def test_scan_error_recovery_and_real_extraction(tmp_path):
         assert (folder / "test/hello.txt").read_bytes() == b"ok"
         assert (folder / "test.zip").is_file()
     finally:
-        window.close()
+        with patch.object(window, "confirm_exit", return_value=True):
+            window.close()

@@ -29,6 +29,7 @@ class NestedLimitConfirmDialog(ContentDialog):
             cancel_text="停止并保留当前产物",
         )
         # Esc 或关闭窗口安全默认保留当前已解产物，避免误丢数据
+        self.explicit_choice = False
         self._choice: str = "stop_keep"
 
         self.message_label.setTextFormat(Qt.TextFormat.RichText)
@@ -79,13 +80,16 @@ class NestedLimitConfirmDialog(ContentDialog):
         return self._choice
 
     def _on_continue(self):
+        self.explicit_choice = True
         self._choice = "continue"
         self.accept()
 
     def _on_stop_keep(self):
+        self.explicit_choice = True
         self._choice = "stop_keep"
         self.reject()
 
     def _on_cancel_task(self):
+        self.explicit_choice = True
         self._choice = "cancel"
         self.reject()

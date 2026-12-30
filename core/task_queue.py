@@ -2,6 +2,7 @@
 多线程任务调度器 — 阶段 4.5 / 5.0：解耦架构，委托管线处理解压
 """
 import os
+from core.continuation import Answer, Session, ContinuationQueue
 import logging
 import time
 import uuid
@@ -64,13 +65,14 @@ def _call_check_volume_completeness(
     return check_volume_completeness(path)
 
 
-class TaskQueue(QObject):
+class TaskQueue(QObject, ContinuationQueue):
     """
     多线程解压任务调度器。
     负责任务并发控制、线程池生命周期、目录递归扫描、用户密码交互协调。
     核心解压逻辑委托给 ExtractionPipeline 处理。
     """
 
+    requests_changed = Signal()
     task_status_changed = Signal(str, str, str, str, str)  # (task_id, filename, status, engine, remark)
     task_progress = Signal(str, str)                        # (task_id, status_text)
     password_needed = Signal(str, str)                      # (task_id, archive_basename)
@@ -106,6 +108,7 @@ class TaskQueue(QObject):
         self._task_allow_protected: set[str] = set()
         self._pending_confirm_tasks: dict[str, dict] = {}
         self._lock = threading.RLock()
+        self.init_sessions()
 
     # ---------- 生命周期 ----------
 
@@ -122,6 +125,8 @@ class TaskQueue(QObject):
         logger.info(f"任务调度器已启动，最大并发: {max_w}，引擎: {self._engine_name}")
 
     def shutdown(self, wait: bool = True, timeout: float = 1.5):
+        if self.unfinished_ids():
+            self.abort_for_exit()
         with self._lock:
             self._running = False
             for tid, evt in list(self._password_events.items()):
@@ -146,11 +151,11 @@ class TaskQueue(QObject):
                     logger.warning(
                         f"任务调度器关闭等待超时 ({timeout}s)，仍有 {len(not_done)} 个任务未退出，转为非阻塞关闭"
                     )
-                    executor.shutdown(wait=False, cancel_futures=True)
+                    executor.shutdown(wait=False, cancel_futures=False)
                 else:
                     executor.shutdown(wait=True, cancel_futures=False)
             else:
-                executor.shutdown(wait=False, cancel_futures=True)
+                executor.shutdown(wait=False, cancel_futures=False)
         logger.info("任务调度器已关闭")
 
     def reload_config(self):
@@ -218,6 +223,7 @@ class TaskQueue(QObject):
         with self._lock:
             self._aborted_tasks.discard(task_id)
             self._task_filenames[task_id] = file_name
+            self.batches.setdefault(task_id, self.current_batch())
             self._task_src_paths[task_id] = src_str
             if self._engine:
                 self._engine.reset_abort(task_id)
@@ -288,6 +294,7 @@ class TaskQueue(QObject):
             prev_src = self._task_src_paths.get(task_id)
             self._aborted_tasks.discard(task_id)
             self._task_filenames[task_id] = file_name
+            self.batches.setdefault(task_id, self.current_batch())
             self._task_src_paths[task_id] = src_str
             if engine_override is not None:
                 self._task_engine_overrides[task_id] = engine_override
@@ -401,6 +408,7 @@ class TaskQueue(QObject):
         """从待开始队列及单任务覆写字典中移除指定任务。"""
         with self._lock:
             existed = self._pending_confirm_tasks.pop(task_id, None) is not None
+            self.release_unused()
             self._task_engine_overrides.pop(task_id, None)
             self._task_output_overrides.pop(task_id, None)
             self._task_allow_protected.discard(task_id)
@@ -450,8 +458,9 @@ class TaskQueue(QObject):
         递归扫描文件夹，将符合条件的压缩包/伪装文件提交到解压队列。
         深度控制由 config.json 中的 max_scan_depth 决定。
         """
-        for result in self.iter_directory(dir_path, threading.Event()):
-            self.accept_scan_result(result, defer_start=defer_start)
+        with self.batch():
+            for result in self.iter_directory(dir_path, threading.Event()):
+                self.accept_scan_result(result, defer_start=defer_start)
 
     def iter_directory(self, dir_path: str, cancel: threading.Event):
         """只读扫描。后台线程不改队列或发出任务信号。"""
@@ -467,6 +476,7 @@ class TaskQueue(QObject):
         name = result.path.name
         with self._lock:
             self._task_filenames[task_id] = name
+            self.batches.setdefault(task_id, self.current_batch())
             self._task_src_paths[task_id] = src
         self.task_registered.emit(task_id, src)
         if result.status:
@@ -517,12 +527,19 @@ class TaskQueue(QObject):
 
     def supply_password(self, task_id: str, password: Optional[str]):
         with self._lock:
+            if task_id in self.sessions:
+                request = self.parked.get(task_id)
+                if request and request.kind == "待输入密码":
+                    return self.resume(task_id, request.token, Answer(password) if password else None)
+                return False
+            if task_id in self.traces:
+                return False
             self._supplied_passwords[task_id] = password
             evt = self._password_events.get(task_id)
         if evt:
             evt.set()
 
-    def _wait_for_user_password(self, task_id: str, timeout: float = 600.0) -> Optional[str]:
+    def _wait_for_user_password(self, task_id: str, timeout: Optional[float] = None) -> Optional[str]:
         if self.is_aborted(task_id):
             with self._lock:
                 self._password_events.pop(task_id, None)
@@ -542,12 +559,12 @@ class TaskQueue(QObject):
                 evt = threading.Event()
                 self._password_events[task_id] = evt
 
-        deadline = time.monotonic() + max(0.5, float(timeout))
+        deadline = None if timeout is None else time.monotonic() + max(0.5, float(timeout))
         try:
             while not evt.wait(timeout=0.5):
                 if self.is_aborted(task_id):
                     return None
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     logger.warning(f"[{task_id}] 等待用户输入密码超时 ({timeout}s)")
                     return None
         finally:
@@ -566,6 +583,13 @@ class TaskQueue(QObject):
     def supply_nested_confirm(self, task_id: str, choice: str) -> None:
         """由 UI 线程回传用户对嵌套解压继续确认的选择 ('continue' | 'stop_keep' | 'cancel') 并唤醒工作线程。"""
         with self._lock:
+            if task_id in self.sessions:
+                request = self.parked.get(task_id)
+                if request and request.kind == "待嵌套确认":
+                    return self.resume(task_id, request.token, choice)
+                return False
+            if task_id in self.traces:
+                return False
             self._nested_confirm_choices[task_id] = choice
             evt = self._nested_confirm_events.get(task_id)
         if evt is not None:
@@ -615,6 +639,8 @@ class TaskQueue(QObject):
     def has_unfinished_work(self) -> bool:
         """检查是否存在任何未完成的排队/运行任务，或挂起的密码/嵌套确认交互。"""
         with self._lock:
+            if self.sessions or self._pending_confirm_tasks:
+                return True
             if any(not f.done() for f in self._futures.keys()):
                 return True
             if self._password_events:
@@ -646,8 +672,11 @@ class TaskQueue(QObject):
 
         with self._lock:
             self._aborted_tasks.add(task_id)
+            if task_id in self.parked:
+                return self.resume(task_id, self.parked[task_id].token, None)
             if task_id in self._pending_confirm_tasks:
                 self._pending_confirm_tasks.pop(task_id, None)
+                self.release_unused()
                 ov_eng = self._task_engine_overrides.pop(task_id, None)
                 self._task_output_overrides.pop(task_id, None)
                 self._task_allow_protected.discard(task_id)
@@ -665,7 +694,7 @@ class TaskQueue(QObject):
                         target_future = fut
                         break
 
-                if target_future is not None and target_future.cancel():
+                if task_id not in self.sessions and target_future is not None and target_future.cancel():
                     self._futures.pop(target_future, None)
                     ov_eng = self._task_engine_overrides.pop(task_id, None)
                     self._task_output_overrides.pop(task_id, None)
@@ -698,13 +727,21 @@ class TaskQueue(QObject):
 
     def abort_all(self) -> None:
         """中止所有进行中/排队中/待开始任务，唤醒全部等待线程，强杀所有引擎子进程并清理残留沙箱。"""
+        self.abort_for_exit()
+        try:
+            self._sandbox.clean_all()
+        except Exception as error:
+            logger.warning("手动中止后清理非活跃残留失败: %s", error)
+
+    def abort_for_exit(self):
+        """退出与更新只回收自身任务，不扫描其他实例的临时目录。"""
         logger.info("收到全部任务中止请求 (abort_all)")
         cancelled_items: list[tuple[str, str, str, str]] = []
         engines_to_terminate: list[BaseEngine] = []
         engine_name = ""
 
         with self._lock:
-            all_tids = set(self._futures.values())
+            all_tids = set(self._futures.values()) | self.sessions.keys()
             all_tids.update(self._pending_confirm_tasks.keys())
             all_tids.update(self._password_events.keys())
             all_tids.update(self._nested_confirm_events.keys())
@@ -712,6 +749,8 @@ class TaskQueue(QObject):
             for tid in all_tids:
                 self._aborted_tasks.add(tid)
 
+            for tid, request in list(self.parked.items()):
+                self.resume(tid, request.token, None)
             for tid in list(self._pending_confirm_tasks.keys()):
                 self._pending_confirm_tasks.pop(tid, None)
                 ov_eng = self._task_engine_overrides.pop(tid, None)
@@ -726,7 +765,7 @@ class TaskQueue(QObject):
                 cancelled_items.append((tid, fname, eff_eng, "待开始任务已中止"))
 
             for fut, tid in list(self._futures.items()):
-                if fut.cancel():
+                if tid not in self.sessions and fut.cancel():
                     self._futures.pop(fut, None)
                     ov_eng = self._task_engine_overrides.pop(tid, None)
                     self._task_output_overrides.pop(tid, None)
@@ -763,12 +802,7 @@ class TaskQueue(QObject):
             except Exception as e:
                 logger.warning(f"abort_all 终止引擎子进程异常: {e}")
 
-        try:
-            self._sandbox.clean_all()
-        except Exception as e:
-            logger.warning(f"abort_all 清理残留沙箱异常: {e}")
-
-    # ---------- 管线构建与单任务处理 ----------
+        self.release_unused()
 
     def _create_pipeline(
         self,
@@ -860,17 +894,30 @@ class TaskQueue(QObject):
                 output_dir_override=output_override,
                 allow_protected=allow_protected,
             )
+            with self._lock:
+                if self._running and isinstance(pipeline, ExtractionPipeline):
+                    self.batches.setdefault(task_id, self.current_batch())
+                    session = Session(self, task_id, Path(src_path), self.traces.setdefault(task_id, []))
+                    self.sessions[task_id] = pipeline.session = session
+                    session.steps = pipeline.process(task_id, src_path)
+                else:
+                    session = None
+            if session:
+                return self._advance(session)
             return pipeline.process(task_id, src_path)
         finally:
             with self._lock:
-                self._active_task_engines.pop(task_id, None)
-                self._task_engine_overrides.pop(task_id, None)
-                self._task_output_overrides.pop(task_id, None)
-                self._task_allow_protected.discard(task_id)
+                if task_id not in self.sessions:
+                    self._active_task_engines.pop(task_id, None)
+                    self._task_engine_overrides.pop(task_id, None)
+                    self._task_output_overrides.pop(task_id, None)
+                    self._task_allow_protected.discard(task_id)
 
     def _on_task_done(self, future: Future):
         with self._lock:
             task_id = self._futures.pop(future, None)
+            self.release_unused()
+        self.requests_changed.emit()
         if future.cancelled():
             logger.info(f"[{task_id}] Future 已取消")
             return

@@ -15,6 +15,8 @@ import sys
 import threading
 import urllib.parse
 import uuid
+from core.continuation import batch_action
+from ui.batch import PasswordDesk, BatchReport
 from collections import deque
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -368,6 +370,17 @@ class MainWindow(QMainWindow):
         self._active_modal_dialog: QDialog | None = None
         self._active_modal_task_id: str | None = None
         self._is_closing: bool = False
+        self.drafts = {}
+        self.last_password = None
+        self.password_desk = None
+        self.deferred_passwords = set()
+        self.prompted_batches = set()
+        self._exit_prompt = False
+        self._applying_update = False
+        self.tasks_page.btn_passwords.clicked.connect(lambda: self.open_passwords())
+        self.tasks_page.btn_report.clicked.connect(self.show_batch_report)
+        self._task_queue.requests_changed.connect(
+            self.refresh_requests, Qt.ConnectionType.QueuedConnection)
 
         # 监听文件夹服务
         self.watch_service = WatchFolderService(self)
@@ -443,9 +456,56 @@ class MainWindow(QMainWindow):
         if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "title_bar"):
             self.title_bar.sync_state()
 
+    def confirm_exit(self):
+        count = len(self.task_queue.unfinished_ids())
+        extra = []
+        if self._scanner.active:
+            extra.append("正在扫描目录")
+        if getattr(self.watch_service, "has_pending_files", lambda: False)():
+            extra.append("监听文件待处理")
+        message = "，".join(([f"还有 {count} 个任务未完成"] if count else []) + extra) or "仍有工作未完成"
+        box = QMessageBox(self)
+        box.setWindowTitle("确认退出")
+        box.setText(message + "。退出后将清理临时文件，保留未完成任务的原压缩包。下次打开需重新解压。")
+        back = box.addButton("返回继续处理", QMessageBox.ButtonRole.RejectRole)
+        leave = box.addButton("确认退出", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(back)
+        box.exec()
+        return box.clickedButton() == leave
+
     def closeEvent(self, event):
+        if self._exit_prompt:
+            event.ignore()
+            return
+        if not self._is_closing and self._has_active_work_for_update():
+            self._exit_prompt = True
+            try:
+                if not self.confirm_exit():
+                    event.ignore()
+                    QTimer.singleShot(0, self._drain_modal_queue)
+                    return
+            finally:
+                self._exit_prompt = False
         self._is_closing = True
+        # Mark all unfinished tasks before settings I/O or dialog teardown can race delivery.
+        self._task_queue.abort_for_exit()
         self._scanner.cancel()
+        if hasattr(self, "watch_service"):
+            self.watch_service.stop()
+            try:
+                self.watch_service.file_ready.disconnect(self._on_watch_file_ready)
+            except (RuntimeError, TypeError):
+                pass
+        self.drafts.clear()
+        if self.password_desk:
+            self.password_desk.reject()
+        self._dismiss_modal_for_task(None)
+        for widget in self._progress_widgets.values():
+            widget.stop_animation()
+        self._task_queue.drain_workers()
+        self._task_queue.shutdown(wait=True)
+        if self.task_queue.cleanup_errors:
+            QMessageBox.warning(self, "临时文件未完全清理", "\n".join(self.task_queue.cleanup_errors))
         try:
             get_theme_notifier().theme_changed.disconnect(self._on_theme_changed)
         except (RuntimeError, TypeError):
@@ -469,18 +529,6 @@ class MainWindow(QMainWindow):
             self._config.save()
         except Exception as e:
             logger.warning(f"保存窗口几何状态失败: {e}")
-        if hasattr(self, "watch_service"):
-            self.watch_service.stop()
-            try:
-                self.watch_service.file_ready.disconnect(self._on_watch_file_ready)
-            except (RuntimeError, TypeError):
-                pass
-        self._dismiss_modal_for_task(None)
-        for widget in self._progress_widgets.values():
-            widget.stop_animation()
-        if hasattr(self._task_queue, "abort_all"):
-            self._task_queue.abort_all()
-        self._task_queue.shutdown(wait=True)
         super().closeEvent(event)
 
     def showEvent(self, event):  # noqa: N802
@@ -826,6 +874,7 @@ class MainWindow(QMainWindow):
             src, missing_prefix="源文件不存在（可能已被移动或移至回收站）"
         )
 
+    @batch_action
     def _on_history_reextract_requested(self, src_path: str) -> None:
         raw = str(src_path or "").strip()
         norm = os.path.normpath(raw) if raw else ""
@@ -912,6 +961,7 @@ class MainWindow(QMainWindow):
 
     # ---------- 路径调度与安检 ----------
 
+    @batch_action
     def _on_drop_paths_ready(self, clean_paths: list[str]):
         """批量处理拖入或选择的路径。"""
         for path in clean_paths:
@@ -929,10 +979,13 @@ class MainWindow(QMainWindow):
         allow_protected: bool = False,
     ) -> bool:
         """统一路径入队安检（供拖拽、监听文件夹、命令行与单实例 IPC 复用）。"""
+        if self._is_closing or self._applying_update:
+            return False
         defer = False if force_auto_start else (not bool(self._config.get("auto_confirm_extract", True)))
         if os.path.isfile(clean_path):
             task_id = str(uuid.uuid4())[:8]
             filename = os.path.basename(clean_path)
+            self.task_queue.batches[task_id] = self.task_queue.current_batch()
             self._task_data[task_id] = {
                 "src_path": clean_path,
                 "filename": filename,
@@ -1021,6 +1074,7 @@ class MainWindow(QMainWindow):
         if not self.watch_service.start(target_dir):
             logger.warning(f"启动监听文件夹服务失败: {target_dir}")
 
+    @batch_action
     def _on_watch_file_ready(self, file_path: str) -> None:
         """响应 WatchFolderService 检测到稳定新压缩包，静默直接加入解压队列。"""
         if not file_path or not os.path.isfile(file_path):
@@ -1029,6 +1083,7 @@ class MainWindow(QMainWindow):
         logger.info(f"监听文件夹静默入队: {clean_path}")
         self._enqueue_single_path(clean_path, silent=True, force_auto_start=True)
 
+    @batch_action
     def enqueue_cli_paths(self, paths: list[str]) -> int:
         """接收命令行或单实例 IPC 转发的路径：激活窗口、切至任务页并全部直通入队。"""
         if self.isMinimized():
@@ -1077,6 +1132,8 @@ class MainWindow(QMainWindow):
 
     def _handle_directory_drop(self, dir_path: str, *, force_auto_start: bool = False):
         """将文件夹转交递归扫描器。"""
+        if self._is_closing or self._applying_update:
+            return False
         defer = False if force_auto_start else (not bool(self._config.get("auto_confirm_extract", True)))
         logger.info(f"启动文件夹递归扫描 (defer_start={defer}): {dir_path}")
         self._scanner.enqueue(dir_path, defer)
@@ -1150,7 +1207,9 @@ class MainWindow(QMainWindow):
                 info["filename"] = os.path.basename(src_path)
 
     def _on_task_status_changed(self, task_id: str, filename: str, status: str, engine: str, remark: str):
-        """信号驱动：原地更新表格行，绝不插入重复行。状态文本原样保留不归一化。"""
+        """保留队列的旧状态信号，在看板上明确标注嵌套确认。"""
+        if status == "待确认继续" and task_id in self.task_queue.traces:
+            status = "待嵌套确认"
         if task_id in self._removed_task_ids:
             return
         row = self._task_rows.get(task_id)
@@ -1212,7 +1271,7 @@ class MainWindow(QMainWindow):
             if item:
                 item.setText(filename)
         self._set_cell(row, TasksPage.COL_STATUS, status)
-        self._set_cell(row, TasksPage.COL_ENGINE, engine)
+        self._set_cell(row, TasksPage.COL_ENGINE, engine or self._task_data.get(task_id, {}).get("engine", ""))
         self._set_cell(row, TasksPage.COL_REMARK, remark)
 
         if _is_terminal_status(status):
@@ -1248,7 +1307,7 @@ class MainWindow(QMainWindow):
                     layers=layers,
                 )
                 self._refresh_history_page()
-        elif status in ("待开始", "排队中", "待确认继续") or status.startswith(
+        elif status in ("待开始", "排队中", "待输入密码", "待嵌套确认", "待确认继续") or status.startswith(
             ("待开始", "排队", "等待", "待确认")
         ):
             widget = self._ensure_progress_widget(task_id, row)
@@ -1282,6 +1341,8 @@ class MainWindow(QMainWindow):
             return
         current_status = self._get_cell_text(row, TasksPage.COL_STATUS)
         data_status = self._task_data.get(task_id, {}).get("status", "")
+        if current_status in ("待输入密码", "待嵌套确认"):
+            return
         if _is_terminal_status(current_status) or _is_terminal_status(data_status):
             return
 
@@ -1316,6 +1377,8 @@ class MainWindow(QMainWindow):
             return
         current_status = self._get_cell_text(row, TasksPage.COL_STATUS)
         data_status = self._task_data.get(task_id, {}).get("status", "")
+        if current_status in ("待输入密码", "待嵌套确认"):
+            return
         if _is_terminal_status(current_status) or _is_terminal_status(data_status):
             return
         if isinstance(status_text, (int, float)) and not isinstance(status_text, bool):
@@ -1361,7 +1424,14 @@ class MainWindow(QMainWindow):
         if row < 0 or row >= self._table.rowCount():
             return
         status = self._get_cell_text(row, TasksPage.COL_STATUS)
-        if status.startswith("成功"):
+        if status == "待嵌套确认":
+            tid = self._table.item(row, TasksPage.COL_FILENAME).data(Qt.ItemDataRole.UserRole)
+            request = self.task_queue.requests().get(tid)
+            if request and request.kind == status:
+                self._on_nested_limit_reached(tid, request.archive, request.layer)
+        elif status == "待输入密码":
+            self.open_passwords(self._table.item(row, TasksPage.COL_FILENAME).data(Qt.ItemDataRole.UserRole))
+        elif status.startswith("成功"):
             self._locate_task_target(row)
         elif (
             status.startswith("失败")
@@ -1534,7 +1604,7 @@ class MainWindow(QMainWindow):
                 includable_pairs.append((r, tid))
 
             if (not _is_terminal_status(st)) and (
-                st in ("正在提取", "验证密码", "排队中", "待确认继续") or "正在" in st
+                st in ("正在提取", "验证密码", "排队中", "待输入密码", "待嵌套确认", "待确认继续") or "正在" in st
             ):
                 if tid:
                     in_progress_ids.append(tid)
@@ -1603,8 +1673,9 @@ class MainWindow(QMainWindow):
             for tid in in_progress_ids:
                 self._abort_task(tid)
         elif chosen == act_batch_retry:
-            for r, tid in retryable_pairs:
-                self._retry_task(r, tid, silent_missing=True)
+            with self._task_queue.batch():
+                for r, tid in retryable_pairs:
+                    self._retry_task(r, tid, silent_missing=True)
         elif chosen == act_batch_remove:
             for r, tid in sorted(removable_pairs, key=lambda pair: pair[0], reverse=True):
                 self._remove_task_row(r, tid)
@@ -1627,7 +1698,7 @@ class MainWindow(QMainWindow):
         is_pending = status == "待开始"
         is_terminal = _is_terminal_status(status)
         is_in_progress = (not is_terminal) and (not is_pending) and (
-            status in ("正在提取", "验证密码", "排队中", "待确认继续") or "正在" in status
+            status in ("正在提取", "验证密码", "排队中", "待输入密码", "待嵌套确认", "待确认继续") or "正在" in status
         )
         is_skipped = ("跳过" in status) and not ("失败" in status or "缺失分卷" in status)
         is_secondary_vol = is_skipped and ("非首卷分卷" in status or "非首卷分卷" in remark)
@@ -1955,6 +2026,7 @@ class MainWindow(QMainWindow):
         logger.info(f"任务已重新提交入队 [old={task_id}, new={new_task_id}]: {src_path}")
         return True
 
+    @batch_action
     def _on_retry_failed_clicked(self) -> None:
         """一键重试列表中所有失败/中止任务。"""
         targets: list[tuple[int, str]] = []
@@ -2051,7 +2123,7 @@ class MainWindow(QMainWindow):
                 failed += 1
             elif "跳过" in st:
                 skipped += 1
-            elif st in ("待开始", "正在提取", "验证密码", "排队中", "待确认继续") or "正在" in st:
+            elif st in ("待开始", "正在提取", "验证密码", "排队中", "待输入密码", "待嵌套确认", "待确认继续") or "正在" in st:
                 in_progress += 1
 
         pending_count = (
@@ -2062,7 +2134,11 @@ class MainWindow(QMainWindow):
         auto_confirm = bool(self._config.get("auto_confirm_extract", True))
 
         self._lbl_stats.setText(f"共 {total} 个任务")
-        self.tasks_page.status_bar.set_counts(total, success, failed, in_progress, skipped)
+        waiting = sum(1 for item in self._task_data.values()
+                      if item.get("status") in ("待输入密码", "待嵌套确认"))
+        self.tasks_page.status_bar.set_counts(total, success, failed, max(0, in_progress - waiting), skipped)
+        self.tasks_page.filter_buttons["pending"].setToolTip(
+            f"待开始 {pending_count} · 待人工处理 {waiting}")
         self.tasks_page.update_confirm_start_state(pending_count, auto_confirm)
         confirm = self.tasks_page.btn_confirm_start
         if self._scanner.active:
@@ -2130,7 +2206,9 @@ class MainWindow(QMainWindow):
 
         for kind, tid, _payload in dropped:
             if kind == "nested_confirm":
-                if hasattr(self._task_queue, "supply_nested_confirm"):
+                if len(_payload) > 3:
+                    self.task_queue.resume(tid, _payload[3], "cancel")
+                elif hasattr(self._task_queue, "supply_nested_confirm"):
                     self._task_queue.supply_nested_confirm(tid, "cancel")
             elif kind in ("password_needed", "password_wrong"):
                 self._task_queue.supply_password(tid, None)
@@ -2150,7 +2228,14 @@ class MainWindow(QMainWindow):
             if hasattr(self._task_queue, "supply_nested_confirm"):
                 self._task_queue.supply_nested_confirm(task_id, "cancel")
             return
+        request = self.task_queue.requests().get(task_id)
+        if task_id in self.task_queue.traces and (not request or request.kind != "待嵌套确认"):
+            return
         entry = (task_id, filename, int(total_extract_count))
+        if request:
+            entry += (request.token,)
+        if entry in self._pending_nested_confirms:
+            return
         self._pending_nested_confirms.append(entry)
         self._modal_queue.append(("nested_confirm", task_id, entry))
         self._drain_modal_queue()
@@ -2159,8 +2244,66 @@ class MainWindow(QMainWindow):
         """向后兼容入口：委托统一 FIFO 模态队列串行消费。"""
         self._drain_modal_queue()
 
+    def password_requests(self):
+        return {t: r for t, r in self.task_queue.requests().items() if r.kind == "待输入密码"}
+
+    def refresh_requests(self):
+        if self._is_closing:
+            return
+        requests = self.password_requests()
+        valid = {(tid, r.token) for tid, r in requests.items()}
+        self.drafts = {k: v for k, v in self.drafts.items() if k in valid}
+        button = self.tasks_page.btn_passwords
+        button.setText(f"输入密码 ({len(requests)})")
+        button.setVisible(bool(requests))
+        if self.password_desk:
+            self.prompted_batches.update(self.task_queue.batches[t] for t in requests)
+            self.password_desk.refresh()
+        self._maybe_trigger_deferred_update()
+
+    def open_passwords(self, tid=None):
+        if self._is_closing or self._applying_update or not self.password_requests():
+            return
+        if self._modal_dialog_open or self._exit_prompt:
+            if not any(item[0] == "desk" for item in self._modal_queue):
+                self._modal_queue.append(("desk", tid, ()))
+            return
+        if not self.password_desk:
+            self.password_desk = PasswordDesk(self)
+            self.password_desk.finished.connect(self._desk_closed)
+        self.prompted_batches.update(self.task_queue.batches[t] for t in self.password_requests())
+        self.password_desk.refresh(tid)
+        if self.password_desk:
+            self.password_desk.show()
+            self.password_desk.raise_()
+
+    def _desk_closed(self, *_):
+        if self.password_desk.result() == 0:
+            self.deferred_passwords.update(self.task_queue.batches[t] for t in self.password_requests())
+        desk, self.password_desk = self.password_desk, None
+        desk.deleteLater()
+        if not self._is_closing:
+            QTimer.singleShot(0, self._drain_modal_queue)
+
+    def show_batch_report(self):
+        if self.password_desk:
+            self.password_desk.reject()
+        self._modal_dialog_open = True
+        dialog = BatchReport(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.timer.stop()
+            dialog.deleteLater()
+            self._modal_dialog_open = False
+            self._drain_modal_queue()
+
     def _on_password_needed(self, task_id: str, archive_name: str):
         """需要输入密码：加入统一 FIFO 模态队列，避免多任务并发重入 exec()。"""
+        if task_id in self.task_queue.traces:
+            if task_id in self.password_requests() and self.task_queue.batches[task_id] not in self.prompted_batches:
+                self.open_passwords(task_id)
+            return
         if self._is_task_inactive_for_modal(task_id):
             self._task_queue.supply_password(task_id, None)
             return
@@ -2169,6 +2312,12 @@ class MainWindow(QMainWindow):
 
     def _on_password_wrong(self, task_id: str):
         """密码错误：加入统一 FIFO 模态队列，再次请求输入。"""
+        if task_id in self.task_queue.traces:
+            self.refresh_requests()
+            if (not self.password_desk and task_id in self.password_requests()
+                    and self.task_queue.batches[task_id] not in self.deferred_passwords):
+                self.open_passwords(task_id)
+            return
         if self._is_task_inactive_for_modal(task_id):
             self._task_queue.supply_password(task_id, None)
             return
@@ -2177,13 +2326,18 @@ class MainWindow(QMainWindow):
 
     def _drain_modal_queue(self):
         """统一串行消费密码框、嵌套确认框与更新弹窗队列，保证同一时刻最多打开 1 个模态对话框。"""
-        if self._modal_dialog_open:
+        if self._modal_dialog_open or self.password_desk or self._exit_prompt or self._is_closing or self._applying_update:
             return
         self._modal_dialog_open = True
         staged_exe_to_apply: Path | None = None
         try:
             while self._modal_queue:
                 kind, task_id, payload = self._modal_queue.popleft()
+                if kind == "desk":
+                    if self.password_requests():
+                        QTimer.singleShot(0, lambda t=task_id: self.open_passwords(t))
+                        break
+                    continue
                 if kind == "nested_confirm" and self._pending_nested_confirms:
                     try:
                         self._pending_nested_confirms.remove(payload)
@@ -2192,6 +2346,10 @@ class MainWindow(QMainWindow):
 
                 if kind == "nested_confirm":
                     filename, total_count = payload[1], payload[2]
+                    if len(payload) > 3:
+                        current = self.task_queue.requests().get(task_id)
+                        if not current or current.token != payload[3]:
+                            continue
                     if self._is_task_inactive_for_modal(task_id):
                         logger.info(f"[{task_id}] 任务已中止或进入终态，跳过嵌套确认弹窗")
                         if hasattr(self._task_queue, "supply_nested_confirm"):
@@ -2213,7 +2371,10 @@ class MainWindow(QMainWindow):
 
                     choice = "cancel" if self._is_task_inactive_for_modal(task_id) else dlg.get_choice()
                     logger.info(f"[{task_id}] 用户嵌套确认选择: {choice}")
-                    if hasattr(self._task_queue, "supply_nested_confirm"):
+                    if len(payload) > 3:
+                        if getattr(dlg, "explicit_choice", True):
+                            self.task_queue.resume(task_id, payload[3], choice)
+                    elif hasattr(self._task_queue, "supply_nested_confirm"):
                         self._task_queue.supply_nested_confirm(task_id, choice)
 
                 elif kind in ("password_needed", "password_wrong"):
@@ -2517,7 +2678,7 @@ class MainWindow(QMainWindow):
 
     def _maybe_trigger_deferred_update(self) -> None:
         """当延迟更新已登记且全部任务与监听缓冲归零时，提示一键重启更新。"""
-        if self._is_closing or self._deferred_update_exe is None or self._deferred_update_prompted:
+        if self._is_closing or self._applying_update or self._deferred_update_exe is None or self._deferred_update_prompted:
             return
         if self._has_active_work_for_update():
             return
@@ -2525,7 +2686,10 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(150, self._prompt_deferred_update)
 
     def _prompt_deferred_update(self) -> None:
-        if self._is_closing or self._deferred_update_exe is None:
+        if self._is_closing or self._applying_update or self._deferred_update_exe is None:
+            return
+        if self._modal_dialog_open or self.password_desk or self._exit_prompt:
+            QTimer.singleShot(300, self._prompt_deferred_update)
             return
         if self._has_active_work_for_update():
             self._deferred_update_prompted = False
@@ -2582,12 +2746,13 @@ class MainWindow(QMainWindow):
             return False
 
         # ---- 守卫 2：活跃任务与监听缓冲守卫 ----
+        abort_before_update = False
         if self._has_active_work_for_update():
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Question)
             box.setWindowTitle("当前有未完成的任务")
             box.setText(
-                "当前仍有正在执行的解压任务或监听目录等待稳定的文件。\n"
+                "仍有未完成的任务、目录扫描或监听文件。\n"
                 "建议等待当前任务完成后再重启更新，以避免中断解压与临时沙箱。"
             )
             btn_defer = box.addButton(
@@ -2608,14 +2773,12 @@ class MainWindow(QMainWindow):
                 return False
             if clicked == btn_abort:
                 logger.info("用户确认中止全部任务并立即应用更新")
-                self._scanner.cancel()
-                self._dismiss_modal_for_task(None)
-                if hasattr(self._task_queue, "abort_all"):
-                    self._task_queue.abort_all()
+                abort_before_update = True
             else:
                 return False
 
         # ---- 守卫 3：监听停机、设置落盘与重命名事务自愈守卫 ----
+        self._applying_update = True
         watch_svc = getattr(self, "watch_service", None)
         was_watching = bool(
             watch_svc is not None
@@ -2625,6 +2788,20 @@ class MainWindow(QMainWindow):
         if watch_svc is not None and hasattr(watch_svc, "stop"):
             watch_svc.stop()
 
+        if abort_before_update:
+            self._task_queue.abort_for_exit()
+            self._scanner.cancel()
+            self._dismiss_modal_for_task(None)
+            self.drafts.clear()
+            if self.password_desk:
+                self.password_desk.reject()
+        self.task_queue.drain_workers()
+        if self.task_queue.cleanup_errors:
+            self._applying_update = False
+            QMessageBox.warning(self, "已暂停更新，临时文件清理失败", "\n".join(self.task_queue.cleanup_errors))
+            if was_watching:
+                self._sync_watch_folder()
+            return False
         if hasattr(self, "settings_page"):
             try:
                 self.settings_page.flush()
@@ -2642,6 +2819,7 @@ class MainWindow(QMainWindow):
         try:
             updater_mod.apply_self_update_and_relaunch(staged_path)
         except updater_mod.UpdateError as exc:
+            self._applying_update = False
             logger.warning(f"应用自更新未完成（已保持当前进程运行）: {exc}")
             if was_watching:
                 self._sync_watch_folder()
@@ -2652,6 +2830,7 @@ class MainWindow(QMainWindow):
             )
             return False
         except Exception as exc:
+            self._applying_update = False
             logger.exception(f"应用自更新发生未预期异常: {exc}")
             if was_watching:
                 self._sync_watch_folder()

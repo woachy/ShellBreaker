@@ -54,13 +54,15 @@ class DirectoryScanner(QObject):
         return self._out is not None
 
     def enqueue(self, path, defer):
-        self._waiting.append((path, defer))
+        key = self._queue.current_batch()
+        self._queue.hold_batch(key)
+        self._waiting.append((path, defer, key))
         if not self.active:
             self._error = ""
             self._start_next()
 
     def _start_next(self):
-        path, self._defer = self._waiting.popleft()
+        path, self._defer, self._key = self._waiting.popleft()
         self._count = 0
         self._cancel = Event()
         self._out = Queue(maxsize=64)
@@ -72,6 +74,9 @@ class DirectoryScanner(QObject):
 
     def cancel(self):
         if self.active:
+            for _, _, key in self._waiting:
+                self._queue.release_batch(key)
+            self._queue.release_batch(self._key)
             self._waiting.clear()
             self._cancel.set()
             self._timer.stop()
@@ -99,7 +104,8 @@ class DirectoryScanner(QObject):
                     self._error = f"扫描失败 · {result}"
                     continue
                 try:
-                    self._queue.accept_scan_result(result, defer_start=self._defer)
+                    with self._queue.batch(self._key):
+                        self._queue.accept_scan_result(result, defer_start=self._defer)
                 except Exception as error:
                     logger.exception("扫描结果入队失败")
                     self._error = f"部分文件未能入队 · {error}"
@@ -109,6 +115,7 @@ class DirectoryScanner(QObject):
         if out is not self._out:
             return
         if done:
+            self._queue.release_batch(self._key)
             if self._waiting:
                 self._start_next()
             else:

@@ -686,7 +686,9 @@ def test_auto_confirm_switch_pending_flow_watch_bypass_and_include_skipped(
         win._on_table_context_menu(QPoint(10, win._table.rowViewportPosition(pending_rows[0]) + 5))
         assert win._task_queue.pending_confirm_count() == 0
     finally:
-        win.close()
+        # 即使断言在待开始阶段失败，离屏清理也不能停在退出询问中。
+        with patch.object(win, "confirm_exit", return_value=True):
+            win.close()
         win.deleteLater()
         _pump_events(20)
 
@@ -932,7 +934,9 @@ def test_pending_abort_all_and_minimized_close_preserve_history_and_geometry(
 
     monkeypatch.setattr(win, "isMinimized", lambda: True)
     monkeypatch.setattr(win, "size", lambda: QSize(160, 28))
-    win.close()
+    with patch.object(win, "confirm_exit", return_value=True) as confirm:
+        win.close()
+    confirm.assert_called_once()
     win.deleteLater()
     _pump_events(20)
 

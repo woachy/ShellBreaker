@@ -395,8 +395,8 @@ class WatchFolderService(QObject):
         return self._running
 
     def has_pending_files(self) -> bool:
-        """返回监听服务运行中且存在处于 3s 稳定期检测的待落盘文件。"""
-        return bool(self._running and self._pending)
+        """监听稳定期和等待后续分卷的首卷均属于待处理文件。"""
+        return bool(self._running and (self._pending or self._waiting_volumes))
 
     def watch_dir(self) -> Optional[Path]:
         """返回当前正在监听的目录路径，未运行时返回 None。"""

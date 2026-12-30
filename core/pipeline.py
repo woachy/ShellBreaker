@@ -2,6 +2,7 @@
 解压核心管线 — 解耦自 TaskQueue 的解压执行引擎。
 包含降维试错链、嵌套解压、伪装包试探与恢复、密码库自学习、容器提权与安全交付。
 """
+from core.continuation import resumable, delegate
 import fnmatch
 import inspect
 import os
@@ -76,6 +77,8 @@ class ExtractionPipeline:
     解压任务执行管线。
     纯逻辑类，与具体的 GUI / 线程调度器解耦，通过回调函数向外报告进度和请求交互。
     """
+
+    session = None
 
     def __init__(
         self,
@@ -175,6 +178,8 @@ class ExtractionPipeline:
             counters["total"] += 1
             counters["cycle"] += 1
             total = counters["total"]
+        if self.session:
+            self.session.trace.append(f"第 {total} 层解压成功")
         self._notify_layer_progress(task_id, 100, total, f"已完成第 {total} 次解压")
         return total
 
@@ -187,6 +192,7 @@ class ExtractionPipeline:
         else:
             self._notify_layer_progress(task_id, 0, 0, "")
 
+    @resumable
     def _check_nested_limit(self, task_id: str, next_archive_name: str) -> bool:
         """
         检查连续解压周期计数是否达到阈值：
@@ -211,7 +217,10 @@ class ExtractionPipeline:
                 f"[{task_id}] 连续解压次数达到阈值 ({cycle_val}/{limit}，累计 {total_val} 次)，"
                 f"等待用户确认: {next_archive_name}"
             )
-            choice = self._wait_for_nested_confirm(task_id, next_archive_name, total_val)
+            if self.session:
+                choice = yield from self.session.pause("待嵌套确认", next_archive_name, total_val)
+            else:
+                choice = self._wait_for_nested_confirm(task_id, next_archive_name, total_val)
             self._check_aborted(task_id)
             if choice == "continue":
                 with self._counters_lock:
@@ -221,6 +230,8 @@ class ExtractionPipeline:
                 return True
             elif choice == "stop_keep":
                 logger.info(f"[{task_id}] 用户选择停止嵌套下钻并保留当前层产物 (累计完成 {total_val} 次)")
+                if self.session:
+                    self.session.trace.append("用户停止嵌套，保留本层产物")
                 self._notify_status(task_id, "", "正在提取", self._engine_name, "")
                 return False
             else:
@@ -437,6 +448,8 @@ class ExtractionPipeline:
         contextual_set: Optional[set[str]] = None,
     ) -> None:
         """记录命中密码：若来自上下文嗅探则优先调用 record_success(..., tag='自动嗅探')，否则走 record_hit。"""
+        if self.session and pwd in self.session.temporary:
+            return
         is_contextual = False
         if contextual_set and pwd in contextual_set:
             is_contextual = True
@@ -482,6 +495,7 @@ class ExtractionPipeline:
 
     # ---------- 核心解压流程 ----------
 
+    @resumable
     def process(self, task_id: str, src_path: str) -> bool:
         """
         执行单任务解压全流程：沙箱创建 -> 准备文件 -> 降维试错 -> 嵌套解压 -> 容器提权 -> 交付 -> 安全清理与删除。
@@ -525,6 +539,8 @@ class ExtractionPipeline:
             sandbox_dir = self._create_sandbox_for_task(task_id, src_path, target_dir)
 
             # Step 2: 加载密码库 + 上下文密码自动嗅探（队首最高优先级）
+            if self.session:
+                self.session.begin(sandbox_dir, target_dir)
             try:
                 self._pwd_mgr.reload()
                 base_passwords = [r["password"] for r in self._pwd_mgr.get_all()]
@@ -549,7 +565,7 @@ class ExtractionPipeline:
             # Step 4: 降维试错链
             self._check_aborted(task_id)
             dest_dir = str(sandbox_dir / "output")
-            self.fallback_extract(
+            (yield from delegate(self.fallback_extract(
                 task_id,
                 actual_file,
                 dest_dir,
@@ -557,13 +573,13 @@ class ExtractionPipeline:
                 cleanup_files,
                 sandbox_dir,
                 is_disguised_source=is_disguised_source,
-            )
+            )))
 
             # Step 4: 嵌套解压
             self._check_aborted(task_id)
             self._notify_status(task_id, "", "正在提取", self._engine_name, "")
             self._notify_progress(task_id, "正在扫描嵌套压缩包...")
-            self.extract_nested(task_id, sandbox_dir, dest_dir, passwords, depth=1)
+            (yield from delegate(self.extract_nested(task_id, sandbox_dir, dest_dir, passwords, depth=1)))
 
             # Step 4.3: 容器提权（将最终数据体搬运至根目录，清理沿途空壳）
             self._check_aborted(task_id)
@@ -584,6 +600,7 @@ class ExtractionPipeline:
             self._check_aborted(task_id)
             self._notify_status(task_id, "", "正在提取", self._engine_name, "")
             self._notify_progress(task_id, "正在搬运到目标路径...")
+            self._check_aborted(task_id)
             if self._supports_kwarg(self._sandbox.deliver_to_target, "target_dir"):
                 final_path = self._sandbox.deliver_to_target(
                     src_path, sandbox_dir, target_dir=target_dir
@@ -656,12 +673,18 @@ class ExtractionPipeline:
                 self._task_counters.pop(task_id, None)
                 self._task_contextual_pwds.pop(task_id, None)
                 self._task_last_errors.pop(task_id, None)
-            self.cleanup_temp_files(cleanup_files)
-            if sandbox_dir is not None and sandbox_dir.exists():
+            owned = not self.session or getattr(self.session, "safe_cleanup", True)
+            if owned:
+                self.cleanup_temp_files(cleanup_files)
+            if owned and sandbox_dir is not None and sandbox_dir.exists():
                 try:
                     self._sandbox.cleanup_sandbox(sandbox_dir)
                 except Exception:
                     pass
+            if self.session:
+                self.session.trace.append(f"交付成功 · {dest_dir}" if success else fail_reason)
+                if self.session.sandbox and self.session.sandbox.exists():
+                    self.session.queue.cleanup_errors.add(str(self.session.sandbox))
             if success:
                 self._notify_status(
                     task_id, os.path.basename(src_path), "成功",
@@ -682,6 +705,7 @@ class ExtractionPipeline:
 
     # ---------- 降维试错链（战役一修复：密码问题阻断 Fallback）----------
 
+    @resumable
     def fallback_extract(
         self,
         task_id: str,
@@ -704,7 +728,7 @@ class ExtractionPipeline:
 
         # 链 ①：原文件盲解
         self._notify_progress(task_id, "盲解：原文件直接提取...")
-        result = self.try_extract_chain(task_id, src, dest, passwords, "原文件盲解")
+        result = (yield from delegate(self.try_extract_chain(task_id, src, dest, passwords, "原文件盲解")))
         if result == "success":
             if dest_path.exists() and any(dest_path.iterdir()):
                 self._record_valid_extraction(task_id)
@@ -739,7 +763,7 @@ class ExtractionPipeline:
                 shutil.copy2(src, renamed)
                 logger.info(f"[{task_id}] 跨盘回退 copy2 改名 .zip → {renamed}")
             cleanup_files.append(renamed)
-            result = self.try_extract_chain(task_id, renamed, dest, passwords, "改名.zip")
+            result = (yield from delegate(self.try_extract_chain(task_id, renamed, dest, passwords, "改名.zip")))
             if result == "success":
                 if dest_path.exists() and any(dest_path.iterdir()):
                     self._record_valid_extraction(task_id)
@@ -752,7 +776,7 @@ class ExtractionPipeline:
         archive_to_repair = cleanup_files[-1] if (should_try_zip_rename and cleanup_files) else src
         if self._engine_supports_repair(archive_to_repair):
             self._notify_progress(task_id, "降维修复提取 (repair)...")
-            result = self.try_repair_chain(task_id, archive_to_repair, dest, passwords)
+            result = (yield from delegate(self.try_repair_chain(task_id, archive_to_repair, dest, passwords)))
             if result == "success":
                 if dest_path.exists() and any(dest_path.iterdir()):
                     self._record_valid_extraction(task_id)
@@ -782,7 +806,7 @@ class ExtractionPipeline:
                     logger.info(
                         f"[{task_id}] 剥离图种载体前缀 ({emb_offset}B) → {sliced.name}"
                     )
-                    result = self.try_extract_chain(task_id, sliced, dest, passwords, "图种偏移提取")
+                    result = (yield from delegate(self.try_extract_chain(task_id, sliced, dest, passwords, "图种偏移提取")))
                     if result == "success":
                         if dest_path.exists() and any(dest_path.iterdir()):
                             self._record_valid_extraction(task_id)
@@ -798,6 +822,7 @@ class ExtractionPipeline:
             raise last_err
         raise ExtractionFailedError(str(src), -1, "降维试错链全部失败（文件损坏）")
 
+    @resumable
     def try_extract_chain(
         self, task_id: str, archive: Path, dest: str, passwords: list[str], label: str,
     ) -> str:
@@ -806,18 +831,19 @@ class ExtractionPipeline:
         返回 "success" | "password_issue" | "file_damage"
         """
         try:
-            self.extract_with_smart_passwords(task_id, archive, dest, passwords, label)
+            (yield from delegate(self.extract_with_smart_passwords(task_id, archive, dest, passwords, label)))
             return "success"
         except (PasswordRequiredError, WrongPasswordError):
             return "password_issue"
         except ExtractionFailedError:
             return "file_damage"
 
+    @resumable
     def try_repair_chain(
         self, task_id: str, archive: Path, dest: str, passwords: list[str],
     ) -> str:
         try:
-            self.repair_with_smart_passwords(task_id, archive, dest, passwords)
+            (yield from delegate(self.repair_with_smart_passwords(task_id, archive, dest, passwords)))
             return "success"
         except (PasswordRequiredError, WrongPasswordError):
             return "password_issue"
@@ -826,10 +852,14 @@ class ExtractionPipeline:
 
     # ---------- 密码智能解压 + 自学习 ----------
 
+    @resumable
     def extract_with_smart_passwords(
         self, task_id: str, archive: Path, dest: str, passwords: list[str], label: str = "",
     ):
         self._check_aborted(task_id)
+        if self.session:
+            self.session.layer(archive, self._engine_name, self._get_counters(task_id)["total"])
+            passwords[:] = self.session.candidates(archive, passwords)
         archive_str = str(archive)
         archive_name = archive.name
         self._notify_status(task_id, "", "正在提取", self._engine_name, "")
@@ -995,47 +1025,18 @@ class ExtractionPipeline:
         # 3) 密码自学习（无限重试，直至正确或用户取消）
         self._notify_progress(task_id, "密码库全败，等待用户输入密码...")
         self._notify_status(task_id, "", "验证密码", self._engine_name, "等待手动输入密码")
-        self._notify_password_needed(task_id, archive.name)
+        yield from self._manual_passwords(
+            task_id, archive, dest, passwords, progress_cb, self._engine_extract
+        )
 
-        while True:
-            self._check_aborted(task_id)
-            user_pwd = self._wait_password(task_id)
-            self._check_aborted(task_id)
-            if user_pwd is None:
-                raise PasswordRequiredError(archive_str, "用户取消密码输入")
-
-            self._clean_dest_dir(dest)
-            try:
-                self._engine_extract(archive_str, dest, password=user_pwd, task_id=task_id, on_progress=progress_cb)
-                logger.info(f"[{task_id}] {label} 用户密码匹配成功")
-                try:
-                    self._pwd_mgr.record_hit(user_pwd)
-                except Exception as pwd_err:
-                    logger.warning(f"[{task_id}] 记录用户手动密码频次失败（不影响已成功解压）: {pwd_err}")
-                if user_pwd not in passwords:
-                    passwords.append(user_pwd)
-                self._notify_progress(task_id, "密码已自动入库 ✅")
-                self._notify_status(task_id, "", "正在提取", self._engine_name, "")
-                return
-            except ExtractionAbortedError:
-                raise
-            except WrongPasswordError:
-                # 密码错误 → 通知 UI 弹错误提示，继续循环
-                logger.info(f"[{task_id}] {label} 用户密码错误，允许重试")
-                self._clean_dest_dir(dest)
-                self._notify_password_wrong(task_id)
-                continue
-            except PasswordRequiredError:
-                self._clean_dest_dir(dest)
-                self._notify_password_wrong(task_id)
-                continue
-            except ExtractionFailedError as e:
-                raise ExtractionFailedError(archive_str, e.returncode, str(e))
-
+    @resumable
     def repair_with_smart_passwords(
         self, task_id: str, archive: Path, dest: str, passwords: list[str],
     ):
         self._check_aborted(task_id)
+        if self.session:
+            self.session.layer(archive, self._engine_name, self._get_counters(task_id)["total"])
+            passwords[:] = self.session.candidates(archive, passwords)
         archive_str = str(archive)
         archive_name = archive.name
         self._notify_status(task_id, "", "正在提取", self._engine_name, "")
@@ -1093,49 +1094,62 @@ class ExtractionPipeline:
 
         self._notify_progress(task_id, "repair 密码库全败，等待用户输入密码...")
         self._notify_status(task_id, "", "验证密码", self._engine_name, "等待手动输入密码")
-        self._notify_password_needed(task_id, archive.name)
+        yield from self._manual_passwords(
+            task_id, archive, dest, passwords, progress_cb, self._engine_repair_extract
+        )
 
+    def _manual_passwords(self, task_id, archive, dest, passwords, progress_cb, extract):
+        """解压和修复共用同一请求、重试和学习策略。"""
+        wrong = False
+        if not self.session:
+            self._notify_password_needed(task_id, archive.name)
         while True:
             self._check_aborted(task_id)
-            user_pwd = self._wait_password(task_id)
+            if self.session:
+                answer = yield from self.session.pause(
+                    "待输入密码", archive, self._get_counters(task_id)["total"] + 1, wrong
+                )
+                password = answer.value if answer else None
+            else:
+                answer = None
+                password = self._wait_password(task_id)
             self._check_aborted(task_id)
-            if user_pwd is None:
-                raise PasswordRequiredError(archive_str, "用户取消密码输入")
-
+            if password is None:
+                raise PasswordRequiredError(str(archive), "用户取消密码输入")
             self._clean_dest_dir(dest)
             try:
-                self._engine_repair_extract(archive_str, dest, password=user_pwd, task_id=task_id, on_progress=progress_cb)
-                logger.info(f"[{task_id}] repair 用户密码匹配成功")
+                extract(str(archive), dest, password=password, task_id=task_id, on_progress=progress_cb)
+            except (WrongPasswordError, PasswordRequiredError):
+                self._clean_dest_dir(dest)
+                wrong = True
+                if not self.session:
+                    self._notify_password_wrong(task_id)
+                continue
+            self._check_aborted(task_id)
+            if answer and not answer.save:
+                self.session.temporary.add(password)
+            else:
                 try:
-                    self._pwd_mgr.record_hit(user_pwd)
-                except Exception as pwd_err:
-                    logger.warning(f"[{task_id}] 记录 repair 用户手动密码频次失败（不影响已成功解压）: {pwd_err}")
-                if user_pwd not in passwords:
-                    passwords.append(user_pwd)
-                self._notify_progress(task_id, "密码已自动入库 ✅")
-                self._notify_status(task_id, "", "正在提取", self._engine_name, "")
-                return
-            except ExtractionAbortedError:
-                raise
-            except WrongPasswordError:
-                logger.info(f"[{task_id}] repair 用户密码错误，允许重试")
-                self._clean_dest_dir(dest)
-                self._notify_password_wrong(task_id)
-                continue
-            except PasswordRequiredError:
-                self._clean_dest_dir(dest)
-                self._notify_password_wrong(task_id)
-                continue
-            except ExtractionFailedError as e:
-                raise ExtractionFailedError(archive_str, e.returncode, str(e))
+                    self._pwd_mgr.record_hit(password)
+                except Exception:
+                    logger.warning("[%s] 记录手动密码频次失败", task_id)
+            if password not in passwords:
+                passwords.append(password)
+            if answer and answer.share:
+                self.session.queue.broadcast(task_id, answer)
+            self._notify_progress(task_id, "密码验证成功")
+            self._notify_status(task_id, "", "正在提取", self._engine_name, "")
+            return
 
+    @resumable
     def extract_with_passwords(
         self, task_id: str, archive: Path, dest: str, passwords: list[str],
     ):
-        self.extract_with_smart_passwords(task_id, archive, dest, passwords, "嵌套")
+        (yield from delegate(self.extract_with_smart_passwords(task_id, archive, dest, passwords, "嵌套")))
 
     # ---------- 嵌套解压与伪装包试探 ----------
 
+    @resumable
     def find_and_convert_disguised_archive(
         self,
         base_dir: Path,
@@ -1251,7 +1265,7 @@ class ExtractionPipeline:
         temp_archive = ensure_unique_path(parent_dir / f"{candidate.stem}{target_ext}")
 
         # 7.5 反复解压阈值暂停确认检查（在原位重命名前，确保 stop_keep 时沙箱原样保留）
-        if not self._check_nested_limit(task_id, candidate.name):
+        if not (yield from delegate(self._check_nested_limit(task_id, candidate.name))):
             return False
 
         # 8. 原位重命名为目标压缩包格式（零磁盘 I/O）+ 写入重命名事务日志
@@ -1283,7 +1297,7 @@ class ExtractionPipeline:
 
             try:
                 try:
-                    self.extract_with_passwords(task_id, temp_archive, str(temp_dest), trial_passwords)
+                    (yield from delegate(self.extract_with_passwords(task_id, temp_archive, str(temp_dest), trial_passwords)))
                 except ExtractionFailedError:
                     if not is_confirmed_polyglot:
                         raise
@@ -1297,12 +1311,12 @@ class ExtractionPipeline:
                         logger.info(
                             f"[{task_id}] 嵌套图种剥离媒体前缀 ({embedded_offset}B) 重试: {sliced_archive.name}"
                         )
-                        self.extract_with_passwords(
+                        (yield from delegate(self.extract_with_passwords(
                             task_id, sliced_archive, str(temp_dest), trial_passwords
-                        )
+                        )))
                     finally:
                         try:
-                            if sliced_archive.exists():
+                            if (not self.session or self.session.safe_cleanup) and sliced_archive.exists():
                                 sliced_archive.unlink()
                         except OSError:
                             pass
@@ -1321,7 +1335,9 @@ class ExtractionPipeline:
                     skipped_archives.add(orig_candidate)
                     self._restore_layer_progress(task_id)
                     return False
-            except (ExtractionAbortedError, OutputWriteError):
+            except (ExtractionAbortedError, OutputWriteError, SandboxError):
+                if self.session and not self.session.safe_cleanup:
+                    raise
                 try:
                     os.replace(temp_archive, orig_candidate)
                 except OSError:
@@ -1444,6 +1460,7 @@ class ExtractionPipeline:
             for f in archive.parent.iterdir()
         )
 
+    @resumable
     def extract_nested(
         self,
         task_id: str,
@@ -1463,6 +1480,8 @@ class ExtractionPipeline:
         # 用户底线：一旦本体解压出来（出现原生业务文件夹），立即停止一切嵌套解压行为，绝不下钻
         native_dirs = self._get_native_folders(base)
         if native_dirs:
+            if self.session:
+                self.session.trace.append("已识别业务文件夹，停止继续解压")
             logger.info(
                 f"[{task_id}] base 目录下已存在原生业务文件夹 ({[d.name for d in native_dirs]})，"
                 f"Data Body 已脱壳，触发绝对熔断，终止嵌套解压"
@@ -1485,13 +1504,15 @@ class ExtractionPipeline:
 
             if not archives:
                 # 检查是否存在单一大文件伪装包并尝试试解压 (Trial Extraction)
-                handled = self.find_and_convert_disguised_archive(
+                handled = (yield from delegate(self.find_and_convert_disguised_archive(
                     base, skipped_archives, task_id, passwords, current_depth
-                )
+                )))
                 if handled:
                     # 检查伪装包解压产物中是否诞生了原生业务文件夹
                     native_dirs = self._get_native_folders(base)
                     if native_dirs:
+                        if self.session:
+                            self.session.trace.append("已识别业务文件夹，停止继续解压")
                         logger.info(
                             f"[{task_id}] 伪装解压后检测到原生业务文件夹 "
                             f"({[d.name for d in native_dirs]})，Data Body 已诞生脱壳，"
@@ -1509,7 +1530,7 @@ class ExtractionPipeline:
                     continue
 
                 # 反复解压阈值暂停确认检查：stop_keep 直接结束下钻保留当前沙箱产物进入正常交付
-                if not self._check_nested_limit(task_id, archive.name):
+                if not (yield from delegate(self._check_nested_limit(task_id, archive.name))):
                     return
 
                 self._notify_progress(task_id, f"处理嵌套压缩包 (层{current_depth}): {archive.name}")
@@ -1523,9 +1544,9 @@ class ExtractionPipeline:
                 )
 
                 try:
-                    self.extract_with_passwords(
+                    (yield from delegate(self.extract_with_passwords(
                         task_id, working_archive, str(temp_dest), archive_passwords
-                    )
+                    )))
                     for learned_pwd in archive_passwords:
                         if learned_pwd not in passwords and learned_pwd not in nested_ctx:
                             passwords.append(learned_pwd)
@@ -1536,6 +1557,8 @@ class ExtractionPipeline:
                     self._check_aborted(task_id)
                     raise
                 except ExtractionFailedError as e:
+                    if self.session:
+                        self.session.trace.append(f"嵌套解压失败 · {archive.name} · exit={e.returncode}")
                     logger.warning(f"[{task_id}] 嵌套解压失败: {archive.name} — {e}")
                     if temp_dest.exists():
                         shutil.rmtree(str(temp_dest), ignore_errors=True)
@@ -1733,6 +1756,8 @@ class ExtractionPipeline:
                 logger.warning(f"[{task_id}] 源文件位于交付目录内，保留整组: {src_path}")
                 return
             for t, stamp in current.items():
+                if self._task_is_aborted(task_id) or self._delete_mode() != mode:
+                    return
                 if _source_stamp(t) != stamp:
                     logger.warning(f"[{task_id}] 分卷已变化，停止清理: {t}")
                     return

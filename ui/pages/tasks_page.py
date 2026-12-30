@@ -76,6 +76,7 @@ class _RemarkDelegate(SecondaryTextDelegate):
 FILTER_ITEMS: list[tuple[str, str]] = [
     ("all", "全部"),
     ("running", "进行中"),
+    ("pending", "待处理"),
     ("success", "成功"),
     ("failed_skipped", "失败·跳过"),
 ]
@@ -311,7 +312,16 @@ class TasksPage(QWidget):
         self.subtitle_label = QLabel(DROP_HINT, self.header_plate)
         self.subtitle_label.setObjectName("PageSubtitle")
         self.subtitle_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        header.addWidget(self.title_label)
+        title_row = QHBoxLayout()
+        title_row.addWidget(self.title_label, 1)
+        self.btn_passwords = SpacedPushButton("输入密码", self.header_plate)
+        self.btn_passwords.setObjectName("PrimaryButton")
+        self.btn_passwords.hide()
+        self.btn_report = SpacedPushButton("批次报告", self.header_plate)
+        self.btn_report.setObjectName("Secondary")
+        title_row.addWidget(self.btn_passwords)
+        title_row.addWidget(self.btn_report)
+        header.addLayout(title_row)
         header.addWidget(self.subtitle_label)
         self.header_plate.sync_plate()
         content_lay.addWidget(self.header_plate)
@@ -331,8 +341,12 @@ class TasksPage(QWidget):
 
         card_header = QWidget(self.task_card)
         card_header.setFixedHeight(48)
-        head_lay = QHBoxLayout(card_header)
-        head_lay.setContentsMargins(16, 0, 12, 0)
+        self._actions_header = card_header
+        self._header_rows = QHBoxLayout(card_header)
+        self._header_rows.setContentsMargins(16, 6, 12, 6)
+        self._header_rows.setSpacing(6)
+        head_lay = QHBoxLayout()
+        self._header_rows.addLayout(head_lay, 1)
         head_lay.setSpacing(6)
 
         self.card_title = SmoothLabel("任务", card_header, get_current_theme().text)
@@ -362,6 +376,12 @@ class TasksPage(QWidget):
             head_lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
             pill.clicked.connect(lambda _checked=False, k=fkey: self.set_filter(k))
 
+        head_lay.addStretch(1)
+        self._filter_row = head_lay
+        head_lay = QHBoxLayout()
+        head_lay.setSpacing(6)
+        self._header_rows.addLayout(head_lay)
+        self._action_row = head_lay
         head_lay.addStretch(1)
 
         # ---- 批量控制按钮 ----
@@ -522,6 +542,18 @@ class TasksPage(QWidget):
     def current_filter(self) -> str:
         return self._active_filter
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_action_row"):
+            self._fit_actions()
+
+    def _fit_actions(self):
+        required = self._filter_row.sizeHint().width() + self._action_row.sizeHint().width() + 42
+        stacked = self.width() < required + 48
+        direction = QHBoxLayout.Direction
+        self._header_rows.setDirection(direction.TopToBottom if stacked else direction.LeftToRight)
+        self._actions_header.setFixedHeight(80 if stacked else 48)
+
     def set_filter(self, filter_key: str) -> None:
         key = filter_key if filter_key in self.filter_buttons else "all"
         changed = key != self._active_filter
@@ -545,7 +577,8 @@ class TasksPage(QWidget):
             else:
                 item = self.table.item(row, self.COL_STATUS)
                 st = item.text() if item else ""
-                matched = classify_task_filter_bucket(st) == active
+                matched = (st in ("待开始", "待输入密码", "待嵌套确认", "待确认继续")
+                           if active == "pending" else classify_task_filter_bucket(st) == active)
             self.table.setRowHidden(row, not matched)
             if matched:
                 visible_count += 1
@@ -579,6 +612,7 @@ class TasksPage(QWidget):
             self.btn_confirm_start.setEnabled(False)
             self.btn_confirm_start.setVisible(False)
         self._refresh_confirm_icon()
+        self._fit_actions()
 
     def _hide_row_more_button(self, *_args) -> None:
         self._hovered_more_row = -1
@@ -622,6 +656,7 @@ class TasksPage(QWidget):
     def refresh_icons(self) -> None:
         theme = get_current_theme()
         self._refresh_confirm_icon()
+        self._fit_actions()
         self.btn_retry_failed.setIcon(glyph_icon(ICON_REFRESH, theme.text2, 14))
         self.btn_abort_all.setIcon(glyph_icon(ICON_CANCEL, theme.danger, 14))
         self.btn_clean_finished.setIcon(glyph_icon(ICON_DELETE, theme.text2, 15))
