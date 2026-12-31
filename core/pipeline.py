@@ -40,6 +40,7 @@ from core.sandbox import (
     record_rename_journal,
     remove_rename_journal,
 )
+from core.volumes import has_duplicate_volume_number
 from core.engine import BaseEngine, WinRAREngine
 from data.password_manager import PasswordManager, extract_contextual_passwords
 from data.config_manager import ConfigManager
@@ -53,23 +54,85 @@ FAST_PRECHECK_MIN_SIZE_BYTES = 50 * 1024 * 1024
 FAST_PRECHECK_MIN_PASSWORDS = 3
 
 
-def _source_stamp(path: Path) -> tuple[int, int, int, int]:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or path.suffix.lower() in PROTECTED_ENDPOINT_EXTS:
+def _regular_stamp(path: Path, info: os.stat_result) -> tuple[int, int, int, int]:
+    if (not stat.S_ISREG(info.st_mode) or path.suffix.lower() in PROTECTED_ENDPOINT_EXTS
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise ValueError(f"禁止删除非普通文件或受保护文件: {path}")
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _source_stamp(path: Path) -> tuple[int, int, int, int]:
+    return _regular_stamp(path, path.lstat())
+
+
+def _delete_verified_file(path: Path, expected: tuple[int, int, int, int],
+                          allowed: Callable[[], bool]) -> bool:
+    """Windows 绑定最终核验和删除到同一句柄。无法锁定时保留，不降级为按路径删除。"""
+    if os.name != "nt":
+        if _source_stamp(path) != expected or not allowed():
+            return False
+        path.unlink()
+        return True
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.restype = wintypes.HANDLE
+    open_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    # DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT
+    handle = open_file(str(path), 0x10080, 1, None, 3, 0x00200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except BaseException:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+    try:
+        if not expected[1] or _regular_stamp(path, os.fstat(fd)) != expected or not allowed():
+            return False
+        # FileDispositionInfo：关闭句柄时删除刚核验的文件。
+        disposition = ctypes.c_ubyte(1)
+        if not kernel.SetFileInformationByHandle(
+            wintypes.HANDLE(handle), 4, ctypes.byref(disposition), ctypes.sizeof(disposition)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return True
+    finally:
+        os.close(fd)
 
 
 def _source_snapshot(src: Path) -> dict[Path, tuple[int, int, int, int]]:
     """在解析路径前排除链接。任一卷无法确认身份时保留整组。"""
     try:
         stamp = _source_stamp(src)
-        group = {p: _source_stamp(p) for p in get_part_group(src, strict=True)}
+        parts = get_part_group(src, strict=True)
+        if has_duplicate_volume_number(parts):
+            logger.warning("同组存在重复卷号，保留全部源文件: %s", src)
+            return {}
+        group = {p: _source_stamp(p) for p in parts}
         if group.get(src.resolve()) == stamp:
             return group
     except (OSError, ValueError, RuntimeError) as exc:
         logger.warning("源文件快照不可用，保留源文件: %s", exc)
     return {}
+
+
+def _delivery_manifest(root: Path) -> dict[str, tuple[int, int]]:
+    """核对名称、类型、普通文件长度；不遍历已搬运的业务子目录。"""
+    if not root.is_dir() or root.is_symlink():
+        raise SandboxError("交付目录不可用，已保留源包")
+    entries = {}
+    for child in root.iterdir():
+        if SandboxManager.is_metadata(child):
+            continue
+        info = child.lstat()
+        entries[child.name] = (stat.S_IFMT(info.st_mode), info.st_size if stat.S_ISREG(info.st_mode) else 0)
+    return entries
 
 
 class ExtractionPipeline:
@@ -506,6 +569,7 @@ class ExtractionPipeline:
         dest_dir = ""
         cleanup_files: list[Path] = []
         fail_reason = ""
+        cleanup_failed = False
 
         with self._counters_lock:
             self._task_counters[task_id] = {"total": 0, "cycle": 0}
@@ -601,6 +665,8 @@ class ExtractionPipeline:
             self._notify_status(task_id, "", "正在提取", self._engine_name, "")
             self._notify_progress(task_id, "正在搬运到目标路径...")
             self._check_aborted(task_id)
+            # 删源任务额外记录业务顶层条目，避免搬运返回后目标缺项仍触发清理。
+            expected = _delivery_manifest(Path(dest_dir)) if snapshot else None
             if self._supports_kwarg(self._sandbox.deliver_to_target, "target_dir"):
                 final_path = self._sandbox.deliver_to_target(
                     src_path, sandbox_dir, target_dir=target_dir
@@ -610,8 +676,13 @@ class ExtractionPipeline:
             dest_dir = final_path
 
             # Step 4.6: 回收沙箱（仅在搬运成功后）
-            self._sandbox.cleanup_sandbox(sandbox_dir)
+            cleanup_failed = self._sandbox.cleanup_sandbox(sandbox_dir) is False
             sandbox_dir = None  # 已回收，防止后续清理
+
+            if expected is not None:
+                delivered = _delivery_manifest(Path(final_path))
+                if not expected or any(delivered.get(k) != v for k, v in expected.items()):
+                    raise SandboxError("交付目录内容不完整，已保留源包")
 
             # 自动删除源文件（三模式：keep / recycle_bin / permanent）
             if snapshot and not self._task_is_aborted(task_id):
@@ -678,12 +749,12 @@ class ExtractionPipeline:
                 self.cleanup_temp_files(cleanup_files)
             if owned and sandbox_dir is not None and sandbox_dir.exists():
                 try:
-                    self._sandbox.cleanup_sandbox(sandbox_dir)
+                    cleanup_failed = self._sandbox.cleanup_sandbox(sandbox_dir) is False
                 except Exception:
-                    pass
+                    cleanup_failed = True
             if self.session:
                 self.session.trace.append(f"交付成功 · {dest_dir}" if success else fail_reason)
-                if self.session.sandbox and self.session.sandbox.exists():
+                if self.session.sandbox and (cleanup_failed or not owned):
                     self.session.queue.cleanup_errors.add(str(self.session.sandbox))
             if success:
                 self._notify_status(
@@ -1183,7 +1254,6 @@ class ExtractionPipeline:
         subdirs = [
             e for e in base_dir.iterdir()
             if e.is_dir()
-            and e.name not in SandboxManager._SYSTEM_FILES
             and e.name not in SYSTEM_METADATA_DIRS
             and not e.name.startswith("._")
             and not e.name.startswith("_tmp_")
@@ -1433,7 +1503,7 @@ class ExtractionPipeline:
         if not path.is_dir():
             return False
         name = path.name
-        if name in SandboxManager._SYSTEM_FILES or name in SYSTEM_METADATA_DIRS:
+        if name in SYSTEM_METADATA_DIRS:
             return False
         if name.startswith((".", "._", "_tmp_", "_repaired")):
             return False
@@ -1572,7 +1642,9 @@ class ExtractionPipeline:
 
                 # 1. 安全删除中间压缩包及其位于沙箱内的所有同族分卷
                 sandbox_resolved = sandbox_dir.resolve()
-                part_group = get_part_group(archive)
+                part_group = get_part_group(archive, strict=True)
+                if has_duplicate_volume_number(part_group):
+                    raise SandboxError(f"嵌套分卷存在重复卷号，保留源包: {archive.name}")
                 if archive.resolve() not in [p.resolve() for p in part_group]:
                     part_group.append(archive)
                 for part in part_group:
@@ -1739,7 +1811,7 @@ class ExtractionPipeline:
         解压成功后按配置的 delete_source_mode 处理源文件及关联同族分卷：
         - "keep"：保留源文件，不执行删除；
         - "recycle_bin"：静默移入 Windows 回收站；
-        - "permanent"：直接物理删除（unlink）；
+        - "permanent"：核验后永久删除，Windows 使用文件句柄；
         若 delete_source_mode 未配置，向后兼容回退到 delete_source_after_extract。
         """
         try:
@@ -1755,25 +1827,23 @@ class ExtractionPipeline:
             if final_p is not None and any(p.resolve().is_relative_to(final_p) for p in current):
                 logger.warning(f"[{task_id}] 源文件位于交付目录内，保留整组: {src_path}")
                 return
-            for t, stamp in current.items():
-                if self._task_is_aborted(task_id) or self._delete_mode() != mode:
-                    return
-                if _source_stamp(t) != stamp:
-                    logger.warning(f"[{task_id}] 分卷已变化，停止清理: {t}")
-                    return
 
+            def allowed() -> bool:
+                return not self._task_is_aborted(task_id) and self._delete_mode() == mode
+
+            for t, stamp in current.items():
+                if not allowed() or _source_stamp(t) != stamp:
+                    logger.warning(f"[{task_id}] 任务或源文件状态变化，停止清理: {t.name}")
+                    return
                 if mode == "recycle_bin":
-                    ok = send_to_recycle_bin(t)
-                    if ok:
-                        logger.info(f"[{task_id}] 源文件已安全移至回收站: {t.name}")
-                    else:
-                        logger.warning(f"[{task_id}] 源文件移至回收站失败: {t.name}")
-                elif mode == "permanent":
-                    try:
-                        t.unlink()
-                        logger.info(f"[{task_id}] 源文件已永久物理删除: {t.name}")
-                    except OSError as unlink_err:
-                        logger.warning(f"[{task_id}] 源文件永久物理删除失败 ({t.name}): {unlink_err}")
+                    # Shell 回收站只接受路径，在调用前再做最后一次身份和模式核验。
+                    ok = _source_stamp(t) == stamp and allowed() and send_to_recycle_bin(t)
+                else:
+                    ok = _delete_verified_file(t, stamp, allowed)
+                if not ok:
+                    logger.warning(f"[{task_id}] 未完成清理，保留后续分卷: {t.name}")
+                    return
+                logger.info(f"[{task_id}] 源文件已清理 ({mode}): {t.name}")
         except Exception as e:
             logger.error(f"[{task_id}] 执行自动删除源文件异常: {e}")
 

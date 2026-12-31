@@ -29,12 +29,16 @@ v1.4.0 先跑 `tests/test_batch_resume.py`。用临时嵌套加密包检查单�
 | 更新 | 运行中的目录扫描也算未完成工作，保留延后更新和失败回滚 | `test_v130_phase1_updater.py`、`test_directory_scan.py` |
 | 单文件升级 | 隔离旧版实际点击更新，核对新版哈希、独立解包、主窗口就绪、旧进程退出、备份清理和设置保留 | `test_v130_phase1_updater.py`、实际打包版 |
 
+### 清理与退出回归
+
+先运行 `tests/test_cleanup_guards.py` 和 `tests/test_queue_boundaries.py`，再运行交付、分卷、批次恢复、目录扫描和更新用例。用临时四卷 7z 加入同号异宽文件，交付内容须正确且五份来源全部保留。对照常规卷组和 part9 到 part10 的进位。模拟第二个条目搬运失败、交付后缺项、首卷清理被拒、入队预检中止和扫描线程延迟退出。仅用模拟回收站和更新替身，禁用真实替换与关机。
+
 ## 模块边界
 
 - `core/directory_scan.py` 遍历目录，按层构造 `VolumeIndex`。索引只表示扫描瞬间的目录内容，不能用它直接决定删源。
 - `ui/directory_scanner.py` 用有界队列把后台结果交给 Qt 主线程。每轮中止丢弃专用队列，已提交任务仍交由 TaskQueue 统一中止。`TaskQueue.scan_directory` 继续提供同步入口。
 - `core/sandbox.py` 独占创建目标目录，再逐项移动。跨卷回退复制或多项搬运可能留下部分输出，不能视为整组原子操作。
-- `core/pipeline.py` 在启用删源时记录文件快照。文件元数据无法检测所有原地修改，最后一次检查与文件删除也有时间差。重要文件建议保留源包。
+- `core/pipeline.py` 在启用删源时记录文件快照。文件元数据无法检测所有原地修改，Windows 永久删除在同一句柄上核验并标记删除，回收站及非 Windows 路径删除仍有时间差。重要文件建议保留源包。
 - `ui/widgets/shell.py` 负责背景缓存，`ui/widgets/nested_limit_dialog.py` 负责嵌套确认。原主窗口模块继续提供对应名称。
 
 ## 单文件启动对照

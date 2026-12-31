@@ -239,6 +239,7 @@ class MainWindow(QMainWindow):
         self._scanner = DirectoryScanner(self, self._task_queue)
         self._scanner.progress.connect(self._on_scan_progress)
         self._scanner.finished.connect(self._on_scan_finished)
+        self._scanner.readers_stopped.connect(self._on_scan_readers_stopped)
         self._sandbox_mgr = SandboxManager()
 
         # ---- 信号绑定 ----
@@ -370,6 +371,7 @@ class MainWindow(QMainWindow):
         self._active_modal_dialog: QDialog | None = None
         self._active_modal_task_id: str | None = None
         self._is_closing: bool = False
+        self._waiting_for_scan_exit = False
         self.drafts = {}
         self.last_password = None
         self.password_desk = None
@@ -459,7 +461,7 @@ class MainWindow(QMainWindow):
     def confirm_exit(self):
         count = len(self.task_queue.unfinished_ids())
         extra = []
-        if self._scanner.active:
+        if self._scanner.active or self._scanner.reading:
             extra.append("正在扫描目录")
         if getattr(self.watch_service, "has_pending_files", lambda: False)():
             extra.append("监听文件待处理")
@@ -490,6 +492,15 @@ class MainWindow(QMainWindow):
         # Mark all unfinished tasks before settings I/O or dialog teardown can race delivery.
         self._task_queue.abort_for_exit()
         self._scanner.cancel()
+        if self._scanner.reading:
+            # 取消会先丢弃结果队列，正在等待文件系统的线程可能尚未退出。
+            # 不在 GUI 线程 join，读线程退出后再完成关窗。
+            self._waiting_for_scan_exit = True
+            self.watch_service.stop()
+            self.tasks_page.drop_card.set_received_hint("正在等待目录扫描退出…")
+            event.ignore()
+            return
+        self._waiting_for_scan_exit = False
         if hasattr(self, "watch_service"):
             self.watch_service.stop()
             try:
@@ -1141,6 +1152,12 @@ class MainWindow(QMainWindow):
     def _on_scan_progress(self, message: str):
         self.tasks_page.drop_card.set_received_hint(message)
         self._update_statistics()
+
+    def _on_scan_readers_stopped(self):
+        if self._waiting_for_scan_exit:
+            self.close()
+        else:
+            self._maybe_trigger_deferred_update()
 
     def _on_scan_finished(self, error: str):
         if self._is_closing:
@@ -2674,7 +2691,7 @@ class MainWindow(QMainWindow):
             if (watch_svc is not None and hasattr(watch_svc, "has_pending_files"))
             else False
         )
-        return self._scanner.active or has_tasks or has_pending_watch
+        return self._scanner.active or self._scanner.reading or has_tasks or has_pending_watch
 
     def _maybe_trigger_deferred_update(self) -> None:
         """当延迟更新已登记且全部任务与监听缓冲归零时，提示一键重启更新。"""
@@ -2796,6 +2813,15 @@ class MainWindow(QMainWindow):
             if self.password_desk:
                 self.password_desk.reject()
         self.task_queue.drain_workers()
+        if self._scanner.reading or self.task_queue.has_unfinished_work():
+            # 目录读取或提交预检仍在退出。结束信号将重新触发延后确认。
+            self._deferred_update_exe = staged_path
+            self._deferred_update_prompted = False
+            self._applying_update = False
+            if was_watching:
+                self._sync_watch_folder()
+            self._maybe_trigger_deferred_update()
+            return False
         if self.task_queue.cleanup_errors:
             self._applying_update = False
             QMessageBox.warning(self, "已暂停更新，临时文件清理失败", "\n".join(self.task_queue.cleanup_errors))

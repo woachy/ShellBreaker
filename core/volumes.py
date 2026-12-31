@@ -26,6 +26,21 @@ def parse_volume_name(name: str) -> tuple[str, str, str] | None:
     return None
 
 
+def has_duplicate_volume_number(parts: Iterable[Path]) -> bool:
+    """仅供清理核验。编号可以自然进位，但同组不能有两个编号相同的文件。"""
+    seen = set()
+    for part in parts:
+        parsed = parse_volume_name(part.name)
+        if parsed is None or not parsed[2]:
+            continue  # 经典 .zip/.rar 主文件不占用 .z01/.r00 的卷号
+        kind, base, digits = parsed
+        key = kind, base, int(digits)
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
 class VolumeIndex(list):
     """兼容 siblings 列表接口。只接收已确认的文件，构建后只读。"""
 

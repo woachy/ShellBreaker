@@ -190,6 +190,7 @@ class ContinuationQueue:
     """All transitions into and out of the parked map hold TaskQueue._lock."""
 
     def init_sessions(self):
+        self._admitting: set[str] = set()
         self.sessions = {}
         self.parked = {}
         self.traces = {}
@@ -231,14 +232,14 @@ class ContinuationQueue:
         with self._lock:
             if not self._sharing:
                 return
-            busy = set(self._futures.values()) | self.sessions.keys() | self._pending_confirm_tasks.keys()
+            busy = self.unfinished_ids()
             active = {self.batches.get(t) for t in busy} | self._leases.keys()
             for key in self._sharing.keys() - active:
                 del self._sharing[key]
 
     def unfinished_ids(self):
         with self._lock:
-            return (set(self._futures.values()) | self.sessions.keys() | self._pending_confirm_tasks.keys()
+            return (self._admitting | set(self._futures.values()) | self.sessions.keys() | self._pending_confirm_tasks.keys()
                     | self._password_events.keys() | self._nested_confirm_events.keys())
 
     def drain_workers(self):

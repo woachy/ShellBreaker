@@ -36,11 +36,16 @@ class DirectoryScanner(QObject):
 
     progress = Signal(str)
     finished = Signal(str)
+    readers_stopped = Signal()
 
     def __init__(self, parent, queue):
         super().__init__(parent)
         self._queue = queue
         self._waiting = deque()
+        self._readers: set[Thread] = set()
+        self._reaper = QTimer(self)
+        self._reaper.setInterval(50)
+        self._reaper.timeout.connect(self._check_readers)
         self._timer = QTimer(self)
         self._timer.setInterval(5)
         self._timer.timeout.connect(self._drain)
@@ -52,6 +57,16 @@ class DirectoryScanner(QObject):
     @property
     def active(self):
         return self._out is not None
+
+    @property
+    def reading(self):
+        return any(thread.is_alive() for thread in self._readers)
+
+    def _check_readers(self):
+        self._readers = {thread for thread in self._readers if thread.is_alive()}
+        if not self._readers:
+            self._reaper.stop()
+            self.readers_stopped.emit()
 
     def enqueue(self, path, defer):
         key = self._queue.current_batch()
@@ -67,8 +82,11 @@ class DirectoryScanner(QObject):
         self._cancel = Event()
         self._out = Queue(maxsize=64)
         results = self._queue.iter_directory(path, self._cancel)
-        Thread(target=_read_directory, args=(results, self._cancel, self._out),
-               daemon=True, name="ShellBreaker-DirectoryScan").start()
+        reader = Thread(target=_read_directory, args=(results, self._cancel, self._out),
+                        daemon=True, name="ShellBreaker-DirectoryScan")
+        reader.start()
+        self._readers.add(reader)
+        self._reaper.start()
         self._timer.start()
         self.progress.emit(f"正在扫描文件夹 · {path}")
 

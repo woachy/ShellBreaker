@@ -219,35 +219,7 @@ class TaskQueue(QObject, ContinuationQueue):
                 return None
 
         task_id = str(uuid.uuid4())[:8]
-        src_str = str(file_path)
-        with self._lock:
-            self._aborted_tasks.discard(task_id)
-            self._task_filenames[task_id] = file_name
-            self.batches.setdefault(task_id, self.current_batch())
-            self._task_src_paths[task_id] = src_str
-            if self._engine:
-                self._engine.reset_abort(task_id)
-        self.task_registered.emit(task_id, src_str)
-
-        # 分卷连续性入队预检：检测到断号直接终态失败，不提交线程池
-        is_complete, missing = _call_check_volume_completeness(file_path)
-        if not is_complete:
-            missing_str = ", ".join(missing)
-            logger.warning(f"分卷不完整，拒绝入队 [id={task_id}]: {src_str} (缺少: {missing_str})")
-            self.task_status_changed.emit(
-                task_id,
-                file_path.name,
-                f"失败(缺失分卷: {missing_str})",
-                self._engine_name or "",
-                f"检测到分卷不完整，缺少: {missing_str}",
-            )
-            return task_id
-
-        logger.info(f"任务已提交 [id={task_id}]: {src_path}")
-        with self._lock:
-            future = self._executor.submit(self._process_task, task_id, src_str)
-            self._futures[future] = task_id
-        future.add_done_callback(self._on_task_done)
+        self.submit_existing(task_id, str(file_path))
         return task_id
 
     def _get_effective_engine_name(self, task_id: str) -> str:
@@ -291,6 +263,9 @@ class TaskQueue(QObject, ContinuationQueue):
         clean_output = self._normalize_output_override(output_dir_override)
 
         with self._lock:
+            if task_id in self._admitting:
+                return
+            self._admitting.add(task_id)
             prev_src = self._task_src_paths.get(task_id)
             self._aborted_tasks.discard(task_id)
             self._task_filenames[task_id] = file_name
@@ -312,48 +287,43 @@ class TaskQueue(QObject, ContinuationQueue):
                 self._pending_confirm_tasks.pop(task_id, None)
             if self._engine:
                 self._engine.reset_abort(task_id)
-        if prev_src != src_str:
-            self.task_registered.emit(task_id, src_str)
-
-        effective_engine_name = self._get_effective_engine_name(task_id)
-
-        # 分卷连续性入队预检：检测到断号直接终态失败，不提交线程池
-        is_complete, missing = _call_check_volume_completeness(file_path, siblings=siblings)
-        if not is_complete:
+        # 预检可能访问慢盘，不持锁。中止和更新守卫必须看见尚无 Future 的任务。
+        try:
+            if prev_src != src_str:
+                self.task_registered.emit(task_id, src_str)
+            engine = self._get_effective_engine_name(task_id)
+            complete, missing = _call_check_volume_completeness(file_path, siblings=siblings)
             with self._lock:
-                self._pending_confirm_tasks.pop(task_id, None)
-            missing_str = ", ".join(missing)
-            logger.warning(f"分卷不完整，拒绝入队 [id={task_id}]: {src_str} (缺少: {missing_str})")
-            self.task_status_changed.emit(
-                task_id,
-                file_path.name,
-                f"失败(缺失分卷: {missing_str})",
-                effective_engine_name,
-                f"检测到分卷不完整，缺少: {missing_str}",
-            )
-            return
-
-        if defer_start:
+                if task_id in self._aborted_tasks:
+                    self._task_engine_overrides.pop(task_id, None)
+                    self._task_output_overrides.pop(task_id, None)
+                    self._task_allow_protected.discard(task_id)
+                    status, remark = "已中止", "入队前已中止"
+                elif not complete:
+                    self._pending_confirm_tasks.pop(task_id, None)
+                    labels = ", ".join(missing)
+                    status = f"失败(缺失分卷: {labels})"
+                    remark = f"检测到分卷不完整，缺少: {labels}"
+                    logger.warning("分卷不完整，拒绝入队 [id=%s]: %s", task_id, labels)
+                elif defer_start:
+                    self._pending_confirm_tasks[task_id] = {"src_path": src_str}
+                    status, remark = "待开始", self._build_pending_remark(clean_output)
+                else:
+                    self._schedule_locked(task_id, src_str)
+                    return
+                self.task_status_changed.emit(task_id, file_name, status, engine, remark)
+        finally:
             with self._lock:
-                self._pending_confirm_tasks[task_id] = {
-                    "src_path": src_str,
-                }
-            remark = self._build_pending_remark(clean_output)
-            logger.info(f"任务进入待开始队列 [id={task_id}]: {src_path}")
-            self.task_status_changed.emit(
-                task_id,
-                file_name,
-                "待开始",
-                effective_engine_name,
-                remark,
-            )
-            return
+                self._admitting.discard(task_id)
+                self.release_unused()
+            self.requests_changed.emit()
 
-        logger.info(f"任务已提交 [id={task_id}]: {src_path}")
-        with self._lock:
-            future = self._executor.submit(self._process_task, task_id, src_str)
-            self._futures[future] = task_id
+    def _schedule_locked(self, task_id: str, src_path: str) -> None:
+        """调用方持锁，从预检或待确认状态直接移交给工作线程。"""
+        future = self._executor.submit(self._process_task, task_id, src_path)
+        self._futures[future] = task_id
         future.add_done_callback(self._on_task_done)
+        logger.info("任务已提交 [id=%s]: %s", task_id, src_path)
 
     # ---------- 待开始确认与单任务覆写管理 ----------
 
@@ -420,35 +390,33 @@ class TaskQueue(QObject, ContinuationQueue):
             self.start()
 
         target_set = set(task_ids) if task_ids is not None else None
-        to_start: list[tuple[str, dict, str, Optional[str]]] = []
-
         with self._lock:
-            ordered_ids = list(self._pending_confirm_tasks.keys())
-            for tid in ordered_ids:
-                if target_set is not None and tid not in target_set:
-                    continue
-                info = self._pending_confirm_tasks.pop(tid)
-                fname = self._task_filenames.get(tid) or os.path.basename(info["src_path"])
-                cur_out = self._task_output_overrides.get(tid)
-                to_start.append((tid, info, fname, cur_out))
+            # 保留原记录直到 Future 登记，避免全部中止漏掉正在确认的任务。
+            to_start = [(tid, info) for tid, info in self._pending_confirm_tasks.items()
+                        if target_set is None or tid in target_set]
 
         started = 0
-        for tid, info, fname, cur_out in to_start:
-            src_str = info["src_path"]
-            eff_eng = self._get_effective_engine_name(tid)
-            remark = f"预设输出至: {cur_out}" if cur_out else ""
+        for tid, info in to_start:
+            engine = self._get_effective_engine_name(tid)
             with self._lock:
-                self._aborted_tasks.discard(tid)
-                if self._engine:
-                    self._engine.reset_abort(tid)
-            self.task_status_changed.emit(tid, fname, "排队中", eff_eng, remark)
-            with self._lock:
-                future = self._executor.submit(self._process_task, tid, src_str)
-                self._futures[future] = tid
-            future.add_done_callback(self._on_task_done)
-            started += 1
-            logger.info(f"待开始任务已确认启动 [id={tid}]: {src_str}")
-
+                if self._pending_confirm_tasks.get(tid) is not info or tid in self._admitting:
+                    continue
+                src = info["src_path"]
+                name = self._task_filenames.get(tid) or os.path.basename(src)
+                output = self._task_output_overrides.get(tid)
+                remark = f"预设输出至: {output}" if output else ""
+                self._admitting.add(tid)
+                try:
+                    self.task_status_changed.emit(tid, name, "排队中", engine, remark)
+                    # 直接连接的槽可同步触发中止或移除。
+                    if self._pending_confirm_tasks.get(tid) is not info:
+                        continue
+                    self._schedule_locked(tid, src)
+                    self._pending_confirm_tasks.pop(tid)
+                    started += 1
+                finally:
+                    self._admitting.discard(tid)
+                    self.release_unused()
         return started
 
     # ---------- 递归扫描（阶段 4.9）----------
@@ -639,7 +607,7 @@ class TaskQueue(QObject, ContinuationQueue):
     def has_unfinished_work(self) -> bool:
         """检查是否存在任何未完成的排队/运行任务，或挂起的密码/嵌套确认交互。"""
         with self._lock:
-            if self.sessions or self._pending_confirm_tasks:
+            if self._admitting or self.sessions or self._pending_confirm_tasks:
                 return True
             if any(not f.done() for f in self._futures.keys()):
                 return True
@@ -741,10 +709,7 @@ class TaskQueue(QObject, ContinuationQueue):
         engine_name = ""
 
         with self._lock:
-            all_tids = set(self._futures.values()) | self.sessions.keys()
-            all_tids.update(self._pending_confirm_tasks.keys())
-            all_tids.update(self._password_events.keys())
-            all_tids.update(self._nested_confirm_events.keys())
+            all_tids = self.unfinished_ids()
             all_tids.update(self._active_task_engines.keys())
             for tid in all_tids:
                 self._aborted_tasks.add(tid)

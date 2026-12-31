@@ -1125,7 +1125,7 @@ class SandboxManager:
             SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
             sandbox = SANDBOX_ROOT / safe_name
             counter = 1
-            while sandbox.exists():
+            while sandbox.exists() or sandbox in self._active_sandboxes.values():
                 sandbox = SANDBOX_ROOT / f"{safe_name}_{counter}"
                 counter += 1
 
@@ -1223,13 +1223,12 @@ class SandboxManager:
                     shutil.move(str(item), str(dest))
                     logger.debug(f"解套 _tmp_ 残留: {item} → {dest}")
                 except Exception as e:
-                    logger.warning(f"解套 _tmp_ 移动失败 ({item} → {dest}): {e}")
-            # 删除空的 _tmp_ 目录
+                    raise SandboxError(f"暂存目录上移失败，停止交付: {item.name} ({e})") from e
+            # 只移除已搬空的目录。新出现或未搬走的内容不得被当成空壳递归删除。
             try:
-                shutil.rmtree(str(tmp_dir), ignore_errors=True)
-                logger.info(f"提权：已清理暂存目录 '{tmp_dir.name}'")
+                tmp_dir.rmdir()
             except OSError as e:
-                logger.warning(f"清理暂存目录失败 ({tmp_dir}): {e}")
+                raise SandboxError(f"暂存目录未清空，停止交付: {tmp_dir.name} ({e})") from e
 
     # ---------- 搬运交付（阶段 4.7）----------
 
@@ -1272,7 +1271,7 @@ class SandboxManager:
 
         items = [
             item for item in output_dir.iterdir()
-            if item.name not in SandboxManager._SYSTEM_FILES and item.name not in SYSTEM_METADATA_DIRS
+            if not SandboxManager.is_metadata(item)
         ]
         if not items:
             raise SandboxError(f"沙箱内没有可交付的内容: {output_dir}")
@@ -1307,6 +1306,11 @@ class SandboxManager:
     _SYSTEM_FILES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", ".localized", "._.DS_Store"})
 
     @staticmethod
+    def is_metadata(entry: Path) -> bool:
+        return ((entry.name in SYSTEM_METADATA_DIRS and entry.is_dir())
+                or (entry.name in SandboxManager._SYSTEM_FILES and entry.is_file()))
+
+    @staticmethod
     def promote_content(output_dir: Path) -> None:
         """
         【容器提权阶段】
@@ -1336,9 +1340,7 @@ class SandboxManager:
 
         # 第三步：回收空壳目录
         for entry in list(output_dir.iterdir()):
-            if (entry.is_dir()
-                    and entry.name not in SandboxManager._SYSTEM_FILES
-                    and entry.name not in SYSTEM_METADATA_DIRS):
+            if entry.is_dir() and entry.name not in SYSTEM_METADATA_DIRS:
                 try:
                     if not any(entry.iterdir()):
                         entry.rmdir()
@@ -1346,17 +1348,17 @@ class SandboxManager:
                 except OSError as e:
                     logger.warning(f"提权：回收空壳失败 ({entry.name}): {e}")
 
-    def cleanup_sandbox(self, sandbox_dir: Path | str):
+    def cleanup_sandbox(self, sandbox_dir: Path | str) -> bool:
         """
         删除整个沙箱目录（仅在搬运成功后或异常清理时调用）。
         若其父目录为 .shellbreaker_sandbox 且此时已空，自动清理该空容器目录。
         """
         sandbox_path = Path(sandbox_dir).resolve()
-        if sandbox_path.exists():
-            if robust_rmtree(sandbox_path):
-                logger.info(f"沙箱已回收: {sandbox_path}")
-            else:
-                logger.warning(f"沙箱回收失败（存在残留）: {sandbox_path}")
+        cleaned = robust_rmtree(sandbox_path)
+        if cleaned:
+            logger.info(f"沙箱已回收: {sandbox_path}")
+        else:
+            logger.warning(f"沙箱回收失败（存在残留）: {sandbox_path}")
 
         parent_container = sandbox_path.parent
         _cleanup_empty_sandbox_container(parent_container)
@@ -1373,6 +1375,7 @@ class SandboxManager:
                 and not parent_container.exists()
             ):
                 self._used_containers.discard(parent_container.resolve())
+        return cleaned
 
     # ---------- 一键清空所有沙箱 ----------
 
